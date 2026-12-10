@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from calendar import month_abbr, month_name
 from collections import Counter
@@ -10,19 +11,21 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from io import BytesIO
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 from cmr_data.archive_sources import MONTHS, archive_item
 from cmr_data.indicators import HISTORY_START, months_before
 
 SHORT_MONTHS = {name.lower(): number for number, name in enumerate(month_abbr) if name}
 RELEASE_TITLES = {
-    "cpi": r"CONSUMER PRICE INDEX",
-    "empsit": r"(?:THE )?EMPLOYMENT SITUATION",
-    "ppi": r"PRODUCER PRICE INDEX(?:ES)?",
-    "jolts": r"JOB OPENINGS AND LABOR TURNOVER",
+    "cpi": ("CONSUMER PRICE INDEX",),
+    "empsit": ("THE EMPLOYMENT SITUATION", "EMPLOYMENT SITUATION"),
+    "ppi": ("PRODUCER PRICE INDEXES", "PRODUCER PRICE INDEX"),
+    "jolts": ("JOB OPENINGS AND LABOR TURNOVER",),
 }
 EXPECTED = {
     "cpi": ("cpi_mom", "cpi_yoy", "core_cpi_mom", "core_cpi_yoy"),
@@ -30,12 +33,19 @@ EXPECTED = {
     "ppi": ("ppi_mom",),
     "jolts": ("jolts_job_openings",),
 }
+# BLS identifies these periods as first published in the following month's issue.
+COMBINED_ISSUES = {
+    ("jolts", date(2025, 12, 9), date(2025, 10, 1)): ("jolts_job_openings",),
+    ("empsit", date(2025, 12, 16), date(2025, 11, 1)): ("nonfarm_payrolls", "average_hourly_earnings"),
+    ("ppi", date(2026, 1, 14), date(2025, 11, 1)): ("ppi_mom",),
+}
+COMBINED_ISSUES_SOURCE = "https://www.bls.gov/bls/2025-lapse-revised-release-dates.htm"
 DATE_TEXT = rf"({'|'.join(MONTHS)})(\d{{1,2}}),(\d{{4}})"
 HEADER_MONTHS = MONTHS | SHORT_MONTHS | {"sept": 9}
 MONTH_HEADER = rf"\b({'|'.join(HEADER_MONTHS)})(?:\.)?(?=\s|\d|$)"
 NUMBER = r"(?:[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)?\.\d+|[+\-−]?\d[\d,]*)"
 MISSING = {"-", "--", "–", "—", "NA", "(NA)", "(1)", "(2)"}
-CHANGE = rf"(?P<verb>increased|rose|advanced|movedup|edgedup|fell|declined|decreased|wasunchanged)(?:by)?(?:(?P<value>{NUMBER})percent)?"
+CHANGE = rf"(?P<verb>increased|rose|advanced|movedup|edgedup|inchedup|fell|declined|decreased|edgeddown|incheddown|wasunchanged)(?:by)?(?:(?P<value>{NUMBER})percent)?"
 
 
 @dataclass(frozen=True)
@@ -54,14 +64,33 @@ class Release:
     published_at: datetime | None
     values: tuple[PublishedValue, ...]
 
+    def first_publication_evidence(self, row: PublishedValue) -> str | None:
+        indicators = COMBINED_ISSUES.get((self.family, self.published_on, self.report_month), ())
+        if row.indicator in indicators and row.reference_month == months_before(self.report_month, 1):
+            return COMBINED_ISSUES_SOURCE
+        return None
+
+
+@dataclass(frozen=True)
+class ArchiveDocument:
+    path: Path
+    metadata: dict | None
+    digest: str | None
+    release: Release | None
+    error: tuple[str, str] | None = None
+
 
 def number(text: str) -> Decimal:
     return Decimal(text.replace(",", "").replace("−", "-").lstrip("$"))
 
 
-def pdf_text(payload: bytes) -> str:
-    reader = PdfReader(BytesIO(payload))
-    return "\n\f\n".join(page.extract_text(extraction_mode="layout") for page in reader.pages[:7])
+def plain_release_text(text: str) -> str:
+    # Some archived PDFs omit the glyph mapping for their news-release text.
+    # Only repair the legacy encoding if the embargo heading identifies it.
+    if "7UDQVPLVVLRQ\x03RI\x03PDWHULDO" not in text:
+        return text
+    glyphs = {glyph: chr(glyph + 29) for glyph in range(3, 96) if glyph != ord("\n")}
+    return text.translate(glyphs | {0x87: "•", 0xB1: "–"})
 
 
 def read_release(payload: bytes, metadata: dict) -> Release:
@@ -71,7 +100,28 @@ def read_release(payload: bytes, metadata: dict) -> Release:
     if metadata.get("sha256") and hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
         raise ValueError("Archive PDF hash changed")
     observed_at = datetime.fromisoformat(metadata["retrieved_at"])
-    release = parse_release(metadata["family"], pdf_text(payload), observed_at)
+    pages = PdfReader(BytesIO(payload)).pages
+    limit = {"cpi": 3, "ppi": 1, "empsit": 7, "jolts": 7}[item.family]
+    layout = "\n\f\n".join(page.extract_text(extraction_mode="layout") for page in pages[:limit])
+    try:
+        release = parse_release(item.family, layout, observed_at)
+    except ValueError as error:
+        try:
+            excerpt = plain_release_text(pages[0].extract_text())
+            release = parse_release(item.family, excerpt, observed_at)
+        except ValueError:
+            raise error from None
+    if item.family == "empsit" and release.report_month >= HISTORY_START:
+        if not any(row.locator.startswith("Employment Situation Summary Table B") for row in release.values):
+            text = layout + "\n\f\n" + "\n\f\n".join(
+                page.extract_text(extraction_mode="layout") for page in pages[limit:limit + 4]
+            )
+            try:
+                extra = parse_release(item.family, text, observed_at)
+            except ValueError:
+                extra = release
+            if len(extra.values) >= len(release.values):
+                release = extra
     if release.published_on != item.issue_date:
         raise ValueError("Archive filename date disagrees with the document")
     if metadata["expected_month"] and str(release.report_month) != metadata["expected_month"]:
@@ -79,18 +129,40 @@ def read_release(payload: bytes, metadata: dict) -> Release:
     return release
 
 
+def read_archive_document(path: Path) -> ArchiveDocument:
+    try:
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.with_suffix(".pdf").read_bytes()
+        retrieved_at = datetime.fromisoformat(metadata["retrieved_at"])
+        digest = hashlib.sha256(raw).hexdigest()
+        if (retrieved_at.utcoffset() is None or not archive_item(metadata["url"]) or not raw.startswith(b"%PDF-")
+                or (metadata.get("sha256") and digest != metadata["sha256"])):
+            raise ValueError("Invalid archive provenance")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        return ArchiveDocument(path, None, None, None, (type(error).__name__, str(error)[:160]))
+    try:
+        return ArchiveDocument(path, metadata, digest, read_release(raw, metadata))
+    except (KeyError, TypeError, ValueError, PdfReadError) as error:
+        return ArchiveDocument(path, metadata, digest, None, (type(error).__name__, str(error)[:160]))
+
+
+def spaced(text: str) -> str:
+    return r"\s*".join(re.escape(character) for character in text if not character.isspace())
+
+
 def parse_release(family: str, text: str, retrieved_at: datetime) -> Release:
     heading = re.search(
-        rf"{RELEASE_TITLES[family]}\s*[-–—:]\s*({'|'.join(MONTHS)})\s+(\d\s*\d\s*\d\s*\d)",
+        rf"(?:{'|'.join(spaced(name) for name in RELEASE_TITLES[family])})\s*[-–—:]\s*"
+        rf"({'|'.join(spaced(month) for month in MONTHS)})\s*(\d\s*\d\s*\d\s*\d)",
         text[:4500], flags=re.I,
     )
     if not heading or retrieved_at.utcoffset() is None:
         raise ValueError("Missing or invalid release identity")
     header = text[:heading.start()]
     published = re.search(DATE_TEXT, compact(header), flags=re.I)
-    if not published or not re.search(r"USDL\s*[-–]?\s*\d(?:[ \t]*\d){1,3}\s*[-–]\s*\d(?:[ \t]*\d){2,4}\b", header):
+    if not published or not re.search(r"U\s*S\s*D\s*L\s*[-–]?\s*\d(?:[ \t]*\d){1,3}\s*[-–]\s*\d(?:[ \t]*\d){2,4}\b", header):
         raise ValueError("Missing BLS publication date or identifier")
-    report_month = date(int(compact(heading[2])), MONTHS[heading[1].lower()], 1)
+    report_month = date(int(compact(heading[2])), MONTHS[compact(heading[1]).lower()], 1)
     published_on = date(int(published[3]), MONTHS[published[1].lower()], int(published[2]))
     if not report_month < published_on <= retrieved_at.date():
         raise ValueError("Unexpected archived publication date")
@@ -101,8 +173,12 @@ def parse_release(family: str, text: str, retrieved_at: datetime) -> Release:
         local = datetime.combine(published_on, time(hour, int(clock[2])), ZoneInfo("America/New_York"))
         if clock[4].upper() in {"ET", local.tzname()}:
             published_at = local.astimezone(timezone.utc)
-    values = EXTRACT[family](text[heading.end():], report_month)
-    if not values:
+    values = EXTRACT[family](text[heading.end():], report_month) if report_month >= HISTORY_START else []
+    if family == "empsit" and "correctedchangeintotalnonfarmemployment" in compact(header).lower():
+        # A reissued document may retain the original embargo header even
+        # though the corrected payroll values were published on a later date.
+        values = [value for value in values if value.indicator != "nonfarm_payrolls"]
+    if not values and report_month >= HISTORY_START:
         raise ValueError("No verifiable numeric values in the release")
     return Release(family, report_month, published_on, published_at, tuple(values))
 
@@ -163,7 +239,7 @@ def match_change(text: str, pattern: str) -> Decimal | None:
     if value is None:
         return None
     result = number(value)
-    return -abs(result) if verb in {"fell", "declined", "decreased"} else result
+    return -abs(result) if verb in {"fell", "declined", "decreased", "edgeddown", "incheddown"} else result
 
 
 def cpi_values(text: str, report: date) -> list[PublishedValue]:
@@ -185,15 +261,26 @@ def cpi_values(text: str, report: date) -> list[PublishedValue]:
             result.extend(values_for(f"{base}_mom", dates, cells[:-1], "CPI Table A · SA one-month change"))
             result.extend(values_for(f"{base}_yoy", [report], cells[-1:], "CPI Table A · NSA 12-month change"))
             continue
-        monthly_context = rf"(?:in{month}|for{month}|overthemonth|after(?:rising|falling|increasing|declining|beingunchanged)(?:{NUMBER}percent)?in{prior})"
-        mom = match_change(summary, rf"{subject}{CHANGE}(?:onaseasonallyadjustedbasis)?{monthly_context}")
+        monthly_context = rf"(?:in{month}|for{month}|overthemonth|forthe(?:second|third|fourth|fifth|sixth)consecutivemonth|after(?:rising|falling|increasing|declining|beingunchanged)(?:{NUMBER}percent)?in{prior})"
+        mom = match_change(
+            summary,
+            rf"{subject}{CHANGE}(?:(?:,?onaseasonallyadjustedbasis,?)?{monthly_context}"
+            r"|onaseasonallyadjustedbasis(?=,|\.))",
+        )
         nsa_all = r"(?:Overthelast12months,?theallitemsindex|Theallitemsindex)"
         nsa_core = r"(?:Theindexforallitemslessfoodandenergy|Theallitemslessfoodandenergyindex)"
         nsa_subject = nsa_all if base == "cpi" else nsa_core
         yoy = match_change(
             summary,
-            rf"{nsa_subject}{CHANGE}(?:beforeseasonaladjustment|(?:over|for)the(?:last|past)?12-?months|overtheyear)",
+            rf"{nsa_subject}(?:also)?{CHANGE}(?:beforeseasonaladjustment|(?:over|for)the(?:last|past)?12-?months|overtheyear|,thelargest12-?month(?:change|increase|decline))",
         )
+        if base == "core_cpi" and yoy is None:
+            unchanged = re.search(
+                rf"The12-?monthchangeintheindexforallitemslessfoodandenergyremainedat({NUMBER})percent",
+                summary, flags=re.I,
+            )
+            if unchanged:
+                yoy = number(unchanged[1])
         result.extend(values_for(f"{base}_mom", [report], [mom], "CPI release summary · SA one-month change"))
         result.extend(values_for(f"{base}_yoy", [report], [yoy], "CPI release summary · NSA 12-month change"))
     return result
@@ -224,7 +311,7 @@ def employment_values(text: str, report: date) -> list[PublishedValue]:
         rf"|(?:changedlittle|wasessentiallyunchanged|waslittlechanged)in{report_name}\((?P<parenthetical>{NUMBER})\))",
         summary[:4500], flags=re.I,
     )
-    rate_match = re.search(rf"unemploymentrate(?:was|remained|changedlittle|held|edgedup|rose|declined|fell|decreased|increased)[a-z]{{0,28}}?(?P<rate>{NUMBER})percent",
+    rate_match = re.search(rf"unemploymentrate(?:was|remained|changedlittle|held|edgedup|edgeddown|rose|declined|fell|decreased|increased)[a-z]{{0,28}}?(?P<rate>{NUMBER})percent",
                            first_paragraph, flags=re.I)
     earnings_match = re.search(
         rf"averagehourlyearnings(?:for|of)allemployeesonprivatenonfarmpayrolls[^$]{{0,110}}\$(?P<earnings>{NUMBER})",
@@ -263,7 +350,7 @@ def ppi_values(text: str, report: date) -> list[PublishedValue]:
             prior = months_before(report, lag)
             month = month_name[prior.month]
             value = match_change(
-                summary, rf"(?:Finaldemandprices|and){CHANGE}in{month}(?:{prior.year})?(?=,|\.|and|\()",
+                summary, rf"(?:Finaldemandprices(?:also)?|and){CHANGE}in{month}(?:{prior.year})?(?=,|\.|and|\()",
             )
             result.extend(values_for("ppi_mom", [prior], [value], "PPI release summary · SA previous-month value"))
     return result

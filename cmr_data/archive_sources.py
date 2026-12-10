@@ -28,6 +28,8 @@ FAMILIES = ("cpi", "empsit", "ppi", "jolts")
 MONTHS = {name.lower(): number for number, name in enumerate(month_name) if name}
 MAX_DOCUMENT = 8 * 1024 * 1024
 USER_AGENT = "CMR-Data/1.0 (+https://crypto-market-reactions.com/)"
+# BLS's May 2021 JOLTS catalog entry links to HTML for both formats.
+CATALOG_OMISSIONS = (f"{BLS}/news.release/archives/jolts_07072021.pdf",)
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,7 @@ def download_archive(
     download = Download(should_continue)
     counts = {"discovered": 0, "downloaded": 0, "cached": 0, "failed": 0, "unavailable_catalogs": 0}
     items = set()
-    for url in extra_urls:
+    for url in (*CATALOG_OMISSIONS, *extra_urls):
         item = archive_item(url)
         if not item:
             raise ValueError("Archive URL must identify an official BLS or DOL PDF")

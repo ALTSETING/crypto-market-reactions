@@ -124,6 +124,20 @@ def test_archived_vintages_stay_independent_and_limits_are_atomic(database):
         cursor.execute("SELECT previous_value, value FROM cmr_macro.visible_revisions WHERE channel = 'free' AND vintage_kind = 'official_release'")
         assert cursor.fetchall() == [(190, 195)]
 
+        cursor.execute(
+            """INSERT INTO cmr_macro.economic_releases
+               (source_id, indicator, reference_month, report_month, value, published_on, document_id,
+                locator, first_publication_evidence)
+               VALUES ('bls','nonfarm_payrolls','2025-10-01','2025-11-01',-105,'2025-12-16',%s,
+                       'Summary Table B',%s)""",
+            (save_document(cursor, "news_release", "https://www.bls.gov/news.release/archives/empsit_12162025.pdf",
+                           b"combined release", retrieved),
+             "https://www.bls.gov/bls/2025-lapse-revised-release-dates.htm"),
+        )
+        cursor.execute("SELECT value, report_month::text, vintage_kind FROM cmr_macro.visible_releases "
+                       "WHERE channel = 'free' AND reference_month = '2025-10-01'")
+        assert cursor.fetchall() == [(-105, "2025-11-01", "first_release")]
+
     def consume(_):
         with closing(psycopg2.connect(database)) as connection, connection, connection.cursor() as cursor:
             cursor.execute("SET LOCAL ROLE cmr_macro_reader")

@@ -8,19 +8,19 @@ import json
 import os
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
+from multiprocessing import get_context
 from pathlib import Path
 from urllib.error import HTTPError
 
 import psycopg2
 from psycopg2.extras import execute_values
-from pypdf.errors import PdfReadError
-
-from cmr_data.archive_sources import download_archive, official_pdf
+from cmr_data.archive_sources import download_archive
 from cmr_data.bls import fetch_bls, normalize, validate_years
 from cmr_data.indicators import HISTORY_START
-from cmr_data.releases import EXPECTED, read_release
+from cmr_data.releases import EXPECTED, read_archive_document
 from cmr_data.store import (
     SOURCE, can_collect, connect, finish_run, save_document, save_snapshot_rows, seed_indicators, start_run,
 )
@@ -64,64 +64,72 @@ def load_snapshots(args, still_enabled) -> list[dict]:
 
 def save_releases(connection, directory: Path) -> dict:
     counts = {"parsed": 0, "failed": 0, "partial": 0, "inserted": 0}
-    for path in sorted(directory.glob("*.json")):
-        try:
-            metadata = json.loads(path.read_text(encoding="utf-8"))
-            raw = path.with_suffix(".pdf").read_bytes()
+    paths = sorted(directory.glob("*.json"))
+    workers = min(4, os.cpu_count() or 1, len(paths))
+    pool = ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) if workers > 1 else None
+    try:
+        documents = pool.map(read_archive_document, paths) if pool else map(read_archive_document, paths)
+        for document in documents:
+            if document.error:
+                counts["failed"] += 1
+                emit({"archive_file": document.path.name, "error": document.error[0],
+                      "detail": document.error[1]}, error=True)
+            metadata, release = document.metadata, document.release
+            if not metadata or (release and release.report_month < HISTORY_START):
+                continue
+            try:
+                raw = document.path.with_suffix(".pdf").read_bytes()
+            except OSError as error:
+                counts["failed"] += 1
+                emit({"archive_file": document.path.name, "error": type(error).__name__}, error=True)
+                continue
+            if hashlib.sha256(raw).hexdigest() != document.digest:
+                counts["failed"] += 1
+                emit({"archive_file": document.path.name, "error": "PayloadChangedDuringImport"}, error=True)
+                continue
             retrieved_at = datetime.fromisoformat(metadata["retrieved_at"])
-            if (retrieved_at.utcoffset() is None or not official_pdf(metadata["url"]) or not raw.startswith(b"%PDF-")
-                    or (metadata.get("sha256") and hashlib.sha256(raw).hexdigest() != metadata["sha256"])):
-                raise ValueError("Invalid archive provenance")
-        except (OSError, KeyError, TypeError, ValueError) as error:
-            counts["failed"] += 1
-            emit({"archive_file": path.name, "error": type(error).__name__, "detail": str(error)[:160]}, error=True)
-            continue
-        try:
-            release = read_release(raw, metadata)
-        except (KeyError, TypeError, ValueError, PdfReadError) as error:
-            # Keep the original document even when its layout needs further work.
             with connection, connection.cursor() as cursor:
                 if not can_collect(cursor, lock=True):
                     raise PermissionError("BLS collection was disabled")
-                save_document(cursor, "news_release", metadata["url"], raw, retrieved_at, metadata.get("discovery_url"))
-            counts["failed"] += 1
-            emit({"archive_file": path.name, "error": type(error).__name__, "detail": str(error)[:160]}, error=True)
-            continue
-        if release.report_month < HISTORY_START:
-            continue
-        expected = set(EXPECTED[release.family])
-        present = {row.indicator for row in release.values if row.reference_month == release.report_month}
-        gaps = sorted(expected - present)
-        if gaps:
-            counts["partial"] += 1
-            emit({"archive_file": path.name, "report_month": str(release.report_month), "missing_current": gaps})
-        with connection, connection.cursor() as cursor:
-            if not can_collect(cursor, lock=True):
-                raise PermissionError("BLS collection was disabled")
-            doc_id = save_document(cursor, "news_release", metadata["url"], raw, retrieved_at, metadata.get("discovery_url"))
-            values = [
-                (SOURCE, row.indicator, row.reference_month, release.report_month, row.value,
-                 release.published_on, release.published_at, doc_id, row.locator)
-                for row in release.values
-            ]
-            result = execute_values(
-                cursor,
-                """INSERT INTO cmr_macro.economic_releases AS existing
-                   (source_id, indicator, reference_month, report_month, value, published_on, published_at,
-                    document_id, locator)
-                   VALUES %s
-                   ON CONFLICT (source_id, indicator, reference_month, published_on, value)
-                   DO UPDATE SET report_month = excluded.report_month, published_at = excluded.published_at,
-                       document_id = excluded.document_id, locator = excluded.locator
-                   WHERE EXISTS (
-                       SELECT 1 FROM cmr_macro.source_documents d WHERE d.id = existing.document_id
-                         AND NOT cmr_macro.approved_release_url(d.url)
-                   )
-                   RETURNING id""",
-                values, fetch=True,
-            )
-        counts["parsed"] += 1
-        counts["inserted"] += len(result)
+                doc_id = save_document(cursor, "news_release", metadata["url"], raw, retrieved_at,
+                                       metadata.get("discovery_url"))
+                if release is None:
+                    continue
+                expected = set(EXPECTED[release.family])
+                present = {row.indicator for row in release.values if row.reference_month == release.report_month}
+                if gaps := sorted(expected - present):
+                    counts["partial"] += 1
+                    emit({"archive_file": document.path.name, "report_month": str(release.report_month),
+                          "missing_current": gaps})
+                values = [
+                    (SOURCE, row.indicator, row.reference_month, release.report_month, row.value,
+                     release.published_on, release.published_at, doc_id, row.locator,
+                     release.first_publication_evidence(row))
+                    for row in release.values
+                ]
+                result = execute_values(
+                    cursor,
+                    """INSERT INTO cmr_macro.economic_releases AS existing
+                       (source_id, indicator, reference_month, report_month, value, published_on, published_at,
+                        document_id, locator, first_publication_evidence)
+                       VALUES %s
+                       ON CONFLICT (source_id, indicator, reference_month, published_on, value)
+                       DO UPDATE SET report_month = excluded.report_month, published_at = excluded.published_at,
+                           document_id = excluded.document_id, locator = excluded.locator,
+                           first_publication_evidence = excluded.first_publication_evidence
+                       WHERE (excluded.first_publication_evidence IS NOT NULL AND
+                              existing.first_publication_evidence IS NULL) OR EXISTS (
+                           SELECT 1 FROM cmr_macro.source_documents d WHERE d.id = existing.document_id
+                             AND NOT cmr_macro.approved_release_url(d.url)
+                       )
+                       RETURNING id""",
+                    values, fetch=True,
+                )
+                counts["parsed"] += 1
+                counts["inserted"] += len(result)
+    finally:
+        if pool:
+            pool.shutdown(cancel_futures=True)
     return counts
 
 

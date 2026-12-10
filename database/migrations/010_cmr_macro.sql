@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS cmr_macro.economic_releases (
     FOREIGN KEY (source_id, indicator) REFERENCES cmr_macro.economic_indicators,
     FOREIGN KEY (source_id, document_id) REFERENCES cmr_macro.source_documents (source_id, id)
 );
+ALTER TABLE cmr_macro.economic_releases ADD COLUMN IF NOT EXISTS first_publication_evidence text;
 CREATE INDEX IF NOT EXISTS cmr_releases_indicator_month
     ON cmr_macro.economic_releases (source_id, indicator, reference_month, published_on);
 CREATE INDEX IF NOT EXISTS cmr_releases_by_month
@@ -214,7 +215,7 @@ LEFT JOIN cmr_macro.source_documents b ON b.id = o.baseline_document_id;
 CREATE OR REPLACE VIEW cmr_macro.visible_releases AS
 SELECT r.id, r.source_id, r.indicator, r.reference_month, r.report_month, r.value, r.published_on,
        r.published_at, d.url AS source_url, d.sha256, d.retrieved_at AS source_retrieved_at, r.locator,
-       CASE WHEN r.reference_month = r.report_month AND
+       CASE WHEN (r.reference_month = r.report_month OR r.first_publication_evidence IS NOT NULL) AND
                  row_number() OVER (
                      PARTITION BY r.source_id, r.indicator, r.reference_month, i.channel
                      ORDER BY r.published_on, r.published_at NULLS LAST, r.id
@@ -327,7 +328,8 @@ GRANT SELECT ON cmr_macro.data_sources TO cmr_macro_collector;
 GRANT SELECT, INSERT ON cmr_macro.source_documents, cmr_macro.economic_releases,
     cmr_macro.economic_revisions TO cmr_macro_collector;
 GRANT UPDATE (discovery_url) ON cmr_macro.source_documents TO cmr_macro_collector;
-GRANT UPDATE (report_month, published_at, document_id, locator) ON cmr_macro.economic_releases TO cmr_macro_collector;
+GRANT UPDATE (report_month, published_at, document_id, locator, first_publication_evidence)
+    ON cmr_macro.economic_releases TO cmr_macro_collector;
 GRANT SELECT, INSERT, UPDATE ON cmr_macro.economic_indicators, cmr_macro.economic_observations,
     cmr_macro.collection_runs, cmr_macro.source_health TO cmr_macro_collector;
 GRANT SELECT, DELETE ON cmr_macro.rate_limit_buckets TO cmr_macro_collector;
