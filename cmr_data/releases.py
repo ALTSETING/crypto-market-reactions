@@ -1,0 +1,289 @@
+"""Extract as-published values from archived BLS news releases."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from calendar import month_abbr, month_name
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from io import BytesIO
+from zoneinfo import ZoneInfo
+
+from pypdf import PdfReader
+
+from cmr_data.archive_sources import MONTHS, official_pdf
+from cmr_data.indicators import HISTORY_START, months_before
+
+SHORT_MONTHS = {name.lower(): number for number, name in enumerate(month_abbr) if name}
+RELEASE_TITLES = {
+    "cpi": r"CONSUMER PRICE INDEX",
+    "empsit": r"(?:THE )?EMPLOYMENT SITUATION",
+    "ppi": r"PRODUCER PRICE INDEX(?:ES)?",
+    "jolts": r"JOB OPENINGS AND LABOR TURNOVER",
+}
+EXPECTED = {
+    "cpi": ("cpi_mom", "cpi_yoy", "core_cpi_mom", "core_cpi_yoy"),
+    "empsit": ("nonfarm_payrolls", "unemployment_rate", "average_hourly_earnings"),
+    "ppi": ("ppi_mom",),
+    "jolts": ("jolts_job_openings",),
+}
+DATE_TEXT = rf"({'|'.join(MONTHS)})(\d{{1,2}}),(\d{{4}})"
+HEADER_MONTHS = MONTHS | SHORT_MONTHS | {"sept": 9}
+MONTH_HEADER = rf"\b({'|'.join(HEADER_MONTHS)})(?:\.)?(?=\s|\d|$)"
+NUMBER = r"(?:[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)?\.\d+|[+\-−]?\d[\d,]*)"
+MISSING = {"-", "--", "–", "—", "NA", "(NA)", "(1)", "(2)"}
+CHANGE = rf"(?P<verb>increased|rose|advanced|movedup|edgedup|fell|declined|decreased|wasunchanged)(?:by)?(?:(?P<value>{NUMBER})percent)?"
+
+
+@dataclass(frozen=True)
+class PublishedValue:
+    indicator: str
+    reference_month: date
+    value: Decimal
+    locator: str
+
+
+@dataclass(frozen=True)
+class Release:
+    family: str
+    report_month: date
+    published_on: date
+    published_at: datetime | None
+    values: tuple[PublishedValue, ...]
+
+
+def number(text: str) -> Decimal:
+    return Decimal(text.replace(",", "").replace("−", "-").lstrip("$"))
+
+
+def pdf_text(payload: bytes) -> str:
+    reader = PdfReader(BytesIO(payload))
+    return "\n\f\n".join(page.extract_text(extraction_mode="layout") for page in reader.pages[:7])
+
+
+def read_release(payload: bytes, metadata: dict) -> Release:
+    url = metadata["url"]
+    if not official_pdf(url) or not payload.startswith(b"%PDF-"):
+        raise ValueError("Unrecognized archive document")
+    if metadata.get("sha256") and hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
+        raise ValueError("Archive PDF hash changed")
+    observed_at = datetime.fromisoformat(metadata["retrieved_at"])
+    release = parse_release(metadata["family"], pdf_text(payload), observed_at)
+    if metadata["expected_month"] and str(release.report_month) != metadata["expected_month"]:
+        raise ValueError("Archive catalog month disagrees with the document")
+    return release
+
+
+def parse_release(family: str, text: str, retrieved_at: datetime) -> Release:
+    heading = re.search(
+        rf"{RELEASE_TITLES[family]}\s*[-–—:]\s*({'|'.join(MONTHS)})\s+(\d\s*\d\s*\d\s*\d)",
+        text[:4500], flags=re.I,
+    )
+    if not heading or retrieved_at.utcoffset() is None:
+        raise ValueError("Missing or invalid release identity")
+    header = text[:heading.start()]
+    published = re.search(DATE_TEXT, compact(header), flags=re.I)
+    if not published or not re.search(r"USDL\s*[-–]?\s*\d(?:[ \t]*\d){1,3}\s*[-–]\s*\d(?:[ \t]*\d){2,4}\b", header):
+        raise ValueError("Missing BLS publication date or identifier")
+    report_month = date(int(compact(heading[2])), MONTHS[heading[1].lower()], 1)
+    published_on = date(int(published[3]), MONTHS[published[1].lower()], int(published[2]))
+    if not report_month < published_on <= retrieved_at.date():
+        raise ValueError("Unexpected archived publication date")
+    clock = re.search(r"\b(\d{1,2}):(\d{2})\s*([ap])\s*\.\s*m\s*\.?\s*\(\s*(ET|EDT|EST)\s*\)", header, flags=re.I)
+    published_at = None
+    if clock:
+        hour = int(clock[1]) % 12 + (12 if clock[3].lower() == "p" else 0)
+        local = datetime.combine(published_on, time(hour, int(clock[2])), ZoneInfo("America/New_York"))
+        if clock[4].upper() in {"ET", local.tzname()}:
+            published_at = local.astimezone(timezone.utc)
+    values = EXTRACT[family](text[heading.end():], report_month)
+    if not values:
+        raise ValueError("No verifiable numeric values in the release")
+    return Release(family, report_month, published_on, published_at, tuple(values))
+
+
+def table_body(text: str, heading: str, length: int) -> str:
+    start = re.search(rf"^[ \t]*{heading}", text, flags=re.I | re.M)
+    return text[start.end():start.end() + length] if start else ""
+
+
+def table_row(table: str, label: str) -> tuple[str, list[Decimal | None]]:
+    match = re.search(rf"^[ \t]*{label}\s*(?:\.[ \t]?){{3,}}[ \t]{{2,}}([^\n]+)", table, flags=re.I | re.M)
+    if not match:
+        return "", []
+    cells = match[1].split()
+    values = []
+    for cell in cells:
+        if cell in MISSING:
+            values.append(None)
+        elif re.fullmatch(rf"\$?(?:{NUMBER})(?:\([a-z0-9]+\)|p)?", cell, flags=re.I):
+            values.append(number(re.sub(r"\([a-z0-9]+\)|p$", "", cell, flags=re.I)))
+        else:
+            return "", []
+    return table[:match.start()], values
+
+
+def table_months(header: str, report: date, count: int) -> list[date]:
+    tokens = re.findall(MONTH_HEADER, header, flags=re.I)
+    if len(tokens) != count or not tokens or HEADER_MONTHS[tokens[-1].lower()] != report.month:
+        return []
+    result = [report]
+    for token in reversed(tokens[:-1]):
+        previous = result[-1]
+        lag = (previous.month - HEADER_MONTHS[token.lower()]) % 12 or 12
+        result.append(months_before(previous, lag))
+    if result[0].year - result[-1].year > 1:
+        return []
+    return list(reversed(result))
+
+
+def values_for(indicator: str, months: list[date], values: list[Decimal | None], locator: str) -> list[PublishedValue]:
+    return [PublishedValue(indicator, month, value, locator)
+            for month, value in zip(months, values)
+            if value is not None and month >= HISTORY_START]
+
+
+def compact(text: str) -> str:
+    # PDF layout extraction can split words and numbers or remove their spaces.
+    return re.sub(r"\s+", "", text.replace("‐", "-"))
+
+
+def match_change(text: str, pattern: str) -> Decimal | None:
+    match = re.search(pattern, text, flags=re.I)
+    if not match:
+        return None
+    verb, value = match["verb"].lower(), match["value"]
+    if verb == "wasunchanged":
+        return Decimal(0)
+    if value is None:
+        return None
+    result = number(value)
+    return -abs(result) if verb in {"fell", "declined", "decreased"} else result
+
+
+def cpi_values(text: str, report: date) -> list[PublishedValue]:
+    table = table_body(text, r"Table A\.\s*Percent changes in CPI", 6500)
+    summary = compact(text.split("\f", 1)[0])[:2500]
+    month = month_name[report.month]
+    prior = month_name[months_before(report, 1).month]
+    result = []
+    for base, label, subject in (
+        ("cpi", "All items", r"TheConsumerPriceIndexforAllUrbanConsumers\(CPI-U\)"),
+        ("core_cpi", "All items less food and energy", r"Theindexforallitemslessfoodandenergy"),
+    ):
+        prefix, cells = table_row(table, label)
+        # A final heading repeating the report month identifies the NSA annual-change column.
+        nsa = re.search(r"\b(?:ended|ending)\s+(?:[A-Za-z]+\.?\s*)?\d{4}", prefix, flags=re.I)
+        month_tokens = re.findall(MONTH_HEADER, prefix[:nsa.start()] if nsa else prefix, flags=re.I)
+        dates = table_months(" ".join(month_tokens), report, len(cells) - 1) if nsa else []
+        if dates:
+            result.extend(values_for(f"{base}_mom", dates, cells[:-1], "CPI Table A · SA one-month change"))
+            result.extend(values_for(f"{base}_yoy", [report], cells[-1:], "CPI Table A · NSA 12-month change"))
+            continue
+        monthly_context = rf"(?:in{month}|for{month}|overthemonth|after(?:rising|falling|increasing|declining|beingunchanged)(?:{NUMBER}percent)?in{prior})"
+        mom = match_change(summary, rf"{subject}{CHANGE}(?:onaseasonallyadjustedbasis)?{monthly_context}")
+        nsa_all = r"(?:Overthelast12months,?theallitemsindex|Theallitemsindex)"
+        nsa_core = r"(?:Theindexforallitemslessfoodandenergy|Theallitemslessfoodandenergyindex)"
+        nsa_subject = nsa_all if base == "cpi" else nsa_core
+        yoy = match_change(
+            summary,
+            rf"{nsa_subject}{CHANGE}(?:beforeseasonaladjustment|(?:over|for)the(?:last|past)?12-?months|overtheyear)",
+        )
+        result.extend(values_for(f"{base}_mom", [report], [mom], "CPI release summary · SA one-month change"))
+        result.extend(values_for(f"{base}_yoy", [report], [yoy], "CPI release summary · NSA 12-month change"))
+    return result
+
+
+def employment_values(text: str, report: date) -> list[PublishedValue]:
+    household = table_body(text, r"Summary table A\.\s*Household data,\s*seasonally adjusted", 9300)
+    establishment = table_body(text, r"Summary table B\.\s*Establishment data,\s*seasonally adjusted", 21000)
+    prefix, payroll = table_row(establishment, "Total nonfarm")
+    months = table_months(prefix, report, len(payroll))
+    result = values_for("nonfarm_payrolls", months, payroll, "Employment Situation Summary Table B · monthly change")
+    prefix, rate = table_row(household, "Unemployment rate")
+    months_a = [months_before(report, lag) for lag in (12, 2, 1, 0)]
+    header_months = Counter(HEADER_MONTHS[m.lower()] for m in re.findall(MONTH_HEADER, prefix, flags=re.I))
+    expected_months = Counter(month.month for month in months_a + months_a[-2:])
+    if len(rate) != 5 or header_months != expected_months:
+        months_a = []
+    result.extend(values_for("unemployment_rate", months_a, rate[:-1], "Employment Situation Summary Table A"))
+    _, earnings = table_row(establishment, "Average hourly earnings")
+    if len(earnings) == len(months):
+        result.extend(values_for("average_hourly_earnings", months, earnings, "Employment Situation Summary Table B · all private employees"))
+    summary = compact(text)[:11000]
+    report_name = month_name[report.month]
+    first_paragraph = summary[:summary.lower().find("reportedtoday") + len("reportedtoday")] if "reportedtoday" in summary.lower() else ""
+    nfp = re.search(
+        rf"Totalnonfarmpayrollemployment(?:"
+        rf"(?P<verb>rose|increased|declined|decreased|fell|edgedup|edgeddown)by(?P<change>{NUMBER})in{report_name}"
+        rf"|(?:changedlittle|wasessentiallyunchanged|waslittlechanged)in{report_name}\((?P<parenthetical>{NUMBER})\))",
+        summary[:4500], flags=re.I,
+    )
+    rate_match = re.search(rf"unemploymentrate(?:was|remained|changedlittle|held|edgedup|rose|declined|fell|decreased|increased)[a-z]{{0,28}}?(?P<rate>{NUMBER})percent",
+                           first_paragraph, flags=re.I)
+    earnings_match = re.search(
+        rf"averagehourlyearnings(?:for|of)allemployeesonprivatenonfarmpayrolls[^$]{{0,110}}\$(?P<earnings>{NUMBER})",
+        summary, flags=re.I,
+    )
+    current_codes = {entry.indicator for entry in result if entry.reference_month == report}
+    if nfp and "nonfarm_payrolls" not in current_codes:
+        value = number(nfp["change"] or nfp["parenthetical"]) / 1000
+        if nfp["verb"] and nfp["verb"].lower() in {"declined", "decreased", "fell", "edgeddown"}:
+            value = -abs(value)
+        result.extend(values_for("nonfarm_payrolls", [report], [value], "Employment Situation release summary"))
+    if rate_match and "unemployment_rate" not in current_codes:
+        result.extend(values_for("unemployment_rate", [report], [number(rate_match["rate"])], "Employment Situation release summary"))
+    if earnings_match and "average_hourly_earnings" not in current_codes:
+        result.extend(values_for("average_hourly_earnings", [report], [number(earnings_match["earnings"])], "Employment Situation · private payroll earnings"))
+    for lag in (1, 2):
+        prior = months_before(report, lag)
+        if any(entry.indicator == "nonfarm_payrolls" and entry.reference_month == prior for entry in result):
+            continue
+        revised = re.search(rf"(?:thechange(?:intotalnonfarmpayrollemployment)?for){month_name[prior.month]}wasrevised(?:up|down)by{NUMBER},from{NUMBER}to(?P<value>{NUMBER})",
+                            summary, flags=re.I)
+        if revised:
+            result.extend(values_for("nonfarm_payrolls", [prior], [number(revised["value"]) / 1000], "Employment Situation · revisions in release text"))
+    return result
+
+
+def ppi_values(text: str, report: date) -> list[PublishedValue]:
+    summary = compact(text.split("\f", 1)[0])[:1000]
+    summary = re.split(r"Leadingthe|Chart1\.", summary, maxsplit=1, flags=re.I)[0]
+    target_month = month_name[report.month]
+    result = []
+    if "seasonallyadjusted" in summary.lower():
+        value = match_change(summary, rf"(?:The)?ProducerPriceIndexforfinaldemand{CHANGE}in{target_month}")
+        result.extend(values_for("ppi_mom", [report], [value], "PPI release summary · SA final demand"))
+        for lag in (1, 2):
+            prior = months_before(report, lag)
+            month = month_name[prior.month]
+            value = match_change(
+                summary, rf"(?:Finaldemandprices|and){CHANGE}in{month}(?:{prior.year})?(?=,|\.|and|\()",
+            )
+            result.extend(values_for("ppi_mom", [prior], [value], "PPI release summary · SA previous-month value"))
+    return result
+
+
+def jolts_values(text: str, report: date) -> list[PublishedValue]:
+    for title, groups in (
+        (r"Table A\.\s*Job openings,\s*hires,\s*and total separations by industry,\s*seasonally adjusted", 3),
+        (r"Table 1\.\s*Job openings levels and rates by industry and region,\s*seasonally adjusted", 2),
+    ):
+        table = table_body(text, title, 4800)
+        prefix, cells = table_row(table, r"Total(?:\s+nonfarm)?")
+        if not cells or len(cells) % groups:
+            continue
+        count = len(cells) // groups
+        tokens = re.findall(MONTH_HEADER, prefix, flags=re.I)
+        if len(tokens) < count:
+            continue
+        months = table_months(" ".join(tokens[:count]), report, count)
+        if months:
+            return values_for("jolts_job_openings", months, cells[:count], "JOLTS · total nonfarm job openings levels (SA)")
+    return []
+
+
+EXTRACT = {"cpi": cpi_values, "empsit": employment_values, "ppi": ppi_values, "jolts": jolts_values}

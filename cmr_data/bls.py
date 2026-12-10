@@ -8,11 +8,13 @@ import os
 import re
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from cmr_data.sources import Use, require_use
@@ -34,14 +36,14 @@ class Series:
 
 
 SERIES = (
-    Series("CUUR0000SA0", "CPI-U all items", "index", "NSA"),
-    Series("CUSR0000SA0", "CPI-U all items", "index", "SA"),
-    Series("CUUR0000SA0L1E", "CPI-U less food and energy", "index", "NSA"),
-    Series("CUSR0000SA0L1E", "CPI-U less food and energy", "index", "SA"),
-    Series("CES0000000001", "Total nonfarm payroll employment", "thousand persons", "SA"),
+    Series("CUUR0000SA0", "CPI-U all items", "index (1982–84=100)", "NSA"),
+    Series("CUSR0000SA0", "CPI-U all items", "index (1982–84=100)", "SA"),
+    Series("CUUR0000SA0L1E", "CPI-U less food and energy", "index (1982–84=100)", "NSA"),
+    Series("CUSR0000SA0L1E", "CPI-U less food and energy", "index (1982–84=100)", "SA"),
+    Series("CES0000000001", "Total nonfarm payroll employment", "thousand jobs", "SA"),
     Series("LNS14000000", "Unemployment rate", "percent", "SA"),
     Series("CES0500000003", "Average hourly earnings, total private", "USD/hour", "SA"),
-    Series("WPSFD4", "PPI final demand", "index", "SA"),
+    Series("WPSFD4", "PPI final demand", "index (Nov 2009=100)", "SA"),
     Series("JTS000000000000000JOL", "JOLTS total nonfarm job openings", "thousand positions", "SA"),
 )
 BY_ID = {s.series_id: s for s in SERIES}
@@ -52,7 +54,7 @@ def validate_years(start: int, end: int) -> None:
         raise ValueError("Request must span 1–10 calendar years, no future years")
 
 
-def fetch_bls(start: int, end: int) -> bytes:
+def fetch_bls(start: int, end: int, *, retry_network: bool = False) -> bytes:
     require_use("bls", Use.COLLECT)
     validate_years(start, end)
     body = json.dumps({
@@ -65,9 +67,19 @@ def fetch_bls(start: int, end: int) -> bytes:
         "Accept": "application/json",
         "User-Agent": "CMR-Data/0.1",
     }, method="POST")
-    # One bounded request per run. Do not retry/reroute around provider limits.
-    with urlopen(request, timeout=30) as response:
-        raw = response.read(MAX_BYTES + 1)
+    attempts = 3 if retry_network else 1
+    for attempt in range(attempts):
+        try:
+            with urlopen(request, timeout=30) as response:
+                raw = response.read(MAX_BYTES + 1)
+            break
+        except HTTPError as exc:
+            if attempt == attempts - 1 or exc.code not in {500, 502, 503, 504} or exc.headers.get("Retry-After"):
+                raise
+        except (URLError, TimeoutError, ConnectionError):
+            if attempt == attempts - 1:
+                raise
+        time.sleep(2 ** (attempt + 1))
     if len(raw) > MAX_BYTES:
         raise ValueError("BLS response exceeds the configured size limit")
     return raw
@@ -89,7 +101,6 @@ def _number(value: object) -> str | None:
 
 def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
     policy = require_use("bls", Use.COLLECT)
-    require_use("bls", Use.REDISTRIBUTE)
     validate_years(start, end)
     if observed_at.tzinfo is None or observed_at.utcoffset() is None:
         raise ValueError("observed_at must be timezone aware")
@@ -97,8 +108,14 @@ def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
     payload = json.loads(raw)
     if payload.get("status") != "REQUEST_SUCCEEDED":
         raise ValueError("BLS did not report REQUEST_SUCCEEDED")
-    if payload.get("message"):
-        raise ValueError("BLS reported warnings; inspect before publishing")
+    messages = payload.get("message", [])
+    # BLS v1 omits catalog metadata. The independent series validation below
+    # still requires data for every requested ID before accepting this notice.
+    catalog_notices = {f"Unable to get Catalog Data for series {sid}" for sid in BY_ID}
+    if not isinstance(messages, list) or any(
+        not isinstance(message, str) or message not in catalog_notices for message in messages
+    ):
+        raise ValueError("BLS reported a data or quota warning")
     series_list = payload["Results"]["series"]
     if not isinstance(series_list, list):
         raise ValueError("Malformed BLS series list")
@@ -127,6 +144,9 @@ def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
             if month > observed_at.strftime("%Y-%m"):
                 raise ValueError("Future BLS observation")
             value = _number(item["value"])
+            footnotes = item.get("footnotes", [])
+            if not isinstance(footnotes, list) or any(not isinstance(note, dict) for note in footnotes):
+                raise ValueError("Malformed BLS footnotes")
             observations.append({
                 "series_id": sid,
                 "name": metadata.name,
@@ -134,7 +154,7 @@ def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
                 "value": value,
                 "unit": metadata.unit,
                 "seasonal_adjustment": metadata.seasonal_adjustment,
-                "footnotes": item.get("footnotes", []),
+                "footnotes": footnotes,
                 "published_at": None,
                 "observed_at": observed_at.isoformat(),
                 "vintage_kind": "api_snapshot",
@@ -153,6 +173,7 @@ def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
         "source_url": API_URL,
         "rights_evidence": list(policy.evidence),
         "disclaimer": DISCLAIMER,
+        "provider_notices": messages,
         "observed_at": observed_at.isoformat(),
         "requested_years": [start, end],
         "raw_sha256": hashlib.sha256(raw).hexdigest(),
@@ -162,7 +183,7 @@ def normalize(raw: bytes, start: int, end: int, observed_at: datetime) -> dict:
 
 
 def save_snapshot(snapshot: dict, directory: Path) -> Path:
-    require_use("bls", Use.REDISTRIBUTE)
+    require_use("bls", Use.COLLECT)
     directory.mkdir(parents=True, exist_ok=True)
     name = f"bls-{uuid.uuid4().hex}.json"
     path = directory / name

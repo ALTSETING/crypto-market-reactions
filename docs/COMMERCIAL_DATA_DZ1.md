@@ -1,60 +1,67 @@
-# CMR commercial data foundation — DZ1
+# CMR 2.0 Commercial Data Foundation · ДЗ1
 
-## Scope
-An isolated, standard-library Python collector and source-policy gate. No production
-website, existing API, database, payments, EMI or legacy datasets are changed.
+## Архітектура та аудит
 
-BLS Public Data API v1 needs no key and supports up to 25 series and 10 years per
-query (25 daily requests, subject to provider limits). This collector uses one
-POST per explicit run; it does not bypass limits or rotate endpoints. It requests
-nine series: headline/core CPI (SA and NSA), payroll employment, unemployment,
-hourly earnings, final-demand PPI and JOLTS job openings.
+CMR має два наявні контури. Python, PostgreSQL і міграції Alembic обслуговують збір новин, ринкових даних і дослідницькі набори. Публічний Next.js App Router працює на Vercel із проєктом Supabase. Історичними подіями й реакціями керують SQL-міграції й серверні запити до Supabase. API `/api/v1/events`, точний пошук за ID, `/api/v1/reactions` та API AI Research досі використовують наявні маршрути й конфігурацію.
 
-- API: https://www.bls.gov/developers/api_signature.htm
-- Limits: https://www.bls.gov/developers/api_faqs.htm
-- Public domain policy: https://www.bls.gov/opub/copyright-information.htm
-- API terms: https://www.bls.gov/developers/termsOfService.htm
+Новий контур складається з Python-збирача, окремої схеми PostgreSQL `cmr_macro`, сторінки `/macro` і групи `/api/v1/macro/*`. Міграція `010_cmr_macro.sql` додає схему, таблиці, індекси, представлення й ролі. Тест у тимчасовій PostgreSQL застосовує міграцію двічі та звіряє наявний запис `public.events`.
 
-Source attribution and the retrieval timestamp travel with each archive. The
-required disclaimer is included. Only official BLS numeric series are qualified.
-The gate distinguishes collection, free display and redistribution; future
-display-only integrations must not grant redistribution rights. Unknown sources
-are denied. Set CMR_DISABLED_SOURCES=bls to stop new BLS captures in this module.
-This is not yet a production-wide publication kill switch.
+Початковий збирач відхиляв придатну відповідь BLS через попередження про метадані JOLTS. Дозволено лише конкретне повідомлення про каталог за умови наявності всіх запитаних рядів. Попередження про дані, квоти й неповні відповіді завершують імпорт помилкою. Перевірка залежностей також виявила критичні проблеми в Next.js 16.3.2. Next.js і його конфігурацію ESLint оновлено до 16.5.1.
 
-## Run
-From the repository root, using Python 3.10+:
+## Джерело та одиниці
 
-    python -m cmr_data.bls --output-dir data/cmr_commercial/bls
-    python -m cmr_data.bls --start-year 2017 --end-year 2026 --output-dir data/cmr_commercial/bls
-    python -m unittest discover -s tests -p test_cmr_data.py -v
+| Показник | Series ID | Одиниці | Коригування / формула поточного значення |
+|---|---|---|---|
+| CPI MoM | `CUSR0000SA0` | % | SA, `100 × (index[t] / index[t−1] − 1)` |
+| CPI YoY | `CUUR0000SA0` | % | NSA, `100 × (index[t] / index[t−12] − 1)` |
+| Core CPI MoM | `CUSR0000SA0L1E` | % | SA, зміна за один місяць |
+| Core CPI YoY | `CUUR0000SA0L1E` | % | NSA, зміна за дванадцять місяців |
+| Nonfarm Payrolls | `CES0000000001` | тис. робочих місць | SA, `level[t] − level[t−1]` |
+| Unemployment Rate | `LNS14000000` | % | SA, офіційне значення ряду |
+| Average Hourly Earnings | `CES0500000003` | доларів США за годину | SA, номінальна оплата всіх працівників приватного сектору |
+| PPI Final Demand MoM | `WPSFD4` | % | SA, зміна індексу за один місяць |
+| JOLTS Job Openings | `JTS000000000000000JOL` | тис. вакансій | SA, загальний несільськогосподарський сектор |
 
-Use valid years (maximum ten inclusive); do not exceed the daily request limit.
-Archives are ignored by Git under data/cmr_commercial/. Keep production archives
-in private server storage. Each successful run writes a new complete JSON
-snapshot with original response, hash, observation date, native values/units,
-seasonal-adjustment status and BLS footnotes. Missing values are null, not zero.
-A partial, failed or unexpected response is rejected; no snapshot is published.
+Індекси CPI з базою 1982–84=100, PPI final demand з базою листопад 2009=100 і рівень зайнятості зберігаються у вихідних одиницях. CMR розраховує відсоткові зміни з точністю до двох знаків і використовує точний місяць порівняння. Якщо вихідне або базове значення відсутнє, результат має значення `null`.
 
-## Evidence boundary
-BLS time-series responses contain current-vintage observations, NOT verified
-historical first-release actuals, consensus, surprise, release timestamps or
-release-time latency. The archive establishes when CMR observed the values,
-not when a value originally became public. Payroll values are employment levels,
-not monthly payroll surprises. CPI/PPI values are index levels, not reported
-inflation percentages. No consensus is synthesized. Captures over time can
-support revision comparisons but no history before collection is claimed.
+Поточний ряд має дату спостереження та посилання на знімок API. Офіційний реліз має значення з документа, дату публікації й UTC-час лише за наявності часу та часового поясу в заголовку. Ревізії між офіційними документами та зміни між знімками API мають різні ознаки. Для запитів Point-in-Time придатні лише підтверджені видання з офіційного архіву та достатньою точністю часу.
 
-## Next gate
-1. Run the tests and a real BLS acquisition from the deployment host; verify all
-   nine series, attribution and timestamp. Record failures honestly.
-2. Add official release calendar/press-release archives with original values,
-   revisions and release timestamps, then BEA/DOL/Fed.
-3. Build private storage, provenance-aware API, source-level publication switches,
-   authenticated per-customer entitlements, and a public FREE macro view.
-4. Qualify authorized third-party display integrations separately. Do not expose
-   raw market or consensus data through paid or public CMR endpoints unless
-   the required rights are established.
+Дані BLS розповсюджуються з атрибуцією, часом отримання та застереженням BLS. Для увімкнення нового джерела окремо визначаються права на збір, показ на сайті та розповсюдження через API. [Умови API BLS](https://www.bls.gov/developers/termsOfService.htm) · [Умови використання матеріалів](https://www.bls.gov/opub/copyright-information.htm) · [Ліміти](https://www.bls.gov/developers/api_faqs.htm) · [Series IDs](https://www.bls.gov/help/hlpforma.htm) · [PPI Final Demand](https://www.bls.gov/ppi/fd-id/ppi-final-demand-intermediate-demand-aggregation-indexes-by-title-and-series-id.htm)
 
-No paid data license has been purchased and no scheduled collection or deployment
-is enabled by this change.
+## Архіви та узгодження даних
+
+Збирач знаходить оригінальні PDF BLS у FRASER і останні бюлетені, які публікує Міністерство праці США. Джерелом дати є сам бюлетень, оскільки дата в каталозі може відрізнятися. Імпорт бере значення з таблиці або з однозначно ідентифікованої фрази анонсу. Оригінал, URL, SHA-256 і час отримання зберігаються незалежно від доступності розпізнаного числа. Логи `archive_file` і `missing_current` вказують на документи й показники, які треба звірити.
+
+Місячні ряди мають прогалини, пов’язані з призупиненням фінансування у 2025 році. Жовтень 2025 відсутній у headline і core CPI. Це також залишає без бази MoM за листопад 2025 та YoY за жовтень 2026. BLS не збирав жовтневий CPS, тому для Unemployment Rate також є прогалина. Окремі релізи CPI, Employment Situation і PPI за жовтень 2025 та JOLTS за вересень 2025 були скасовані. Для PPI й JOLTS у поточних рядах можуть бути значення, оприлюднені в пізнішому бюлетені.
+
+Сезонні коефіцієнти CPI можуть змінювати останні п’ять років SA-індексів. Щомісячні таблиці й архіви охоплюють частину редакцій. Окремі річні пакети сезонних поправок і повні таблиці історичних редакцій CES мають окремі формати. Локальний HTTP-доступ до `www.bls.gov` повертав 403 для цих файлів. [Каталоги релізів BLS](https://www.bls.gov/bls/news-release/) · [DOL Economic Data](https://www.dol.gov/newsroom/economicdata) · [FRASER](https://fraser.stlouisfed.org/title/employment-situation-144) · [CES Vintage Data](https://www.bls.gov/web/empsit/cesvindata.htm) · [CPI Seasonal Adjustment](https://www.bls.gov/cpi/seasonal-adjustment/) · [Зміни графіка BLS](https://www.bls.gov/bls/2025-lapse-revised-release-dates.htm)
+
+## Запуск і деплой
+
+1. Для preview створіть окрему базу PostgreSQL або чинний ізольований preview-проєкт Supabase. Для запуску міграції потрібна роль із правом створення схем і ролей. Застосуйте `database/migrations/010_cmr_macro.sql` через SQL editor чи `psql -v ON_ERROR_STOP=1`. Ту саму міграцію можна повторити.
+2. У кожному середовищі створіть два окремі логіни з різними паролями. Надайте read-логіну членство тільки в групі `cmr_macro_reader`, а логіну збирача — у `cmr_macro_collector`. Reader бачить відфільтровані представлення та має доступ до лічильника API. Сирі файли доступні збирачеві й адміністраторові.
+3. Налаштуйте секрет `CMR_MACRO_COLLECTOR_DATABASE_URL` у відповідному середовищі GitHub Actions. Потрібен прямий DSN або session pooler для блокування на рівні сеансу. Для Vercel встановіть серверні `CMR_MACRO_READ_DATABASE_URL`, `CMR_MACRO_FREE_API_KEY` і `CMR_MACRO_PREMIUM_API_KEY`. Для віддаленого read DSN використовуйте `sslmode=verify-full` і довірений CA. Ключі API мають містити щонайменше 32 символи, бути окремими для кожного рівня та середовища.
+4. Виконайте імпорт і перевірте preview, підставивши URL та ключі через секрети середовища. Production готується тією самою міграцією з власними ролями. Після вдалого preview перевіряються регресії сайту, стан джерела, OpenAPI й видача даних перед запуском збирача в Production.
+
+```sh
+python -m pip install -r requirements-macro.txt
+python -m cmr_data.collect timeseries
+python -m cmr_data.collect archives --fetch
+python -m cmr_data.collect archives --fetch --start 2017-01-01 --limit 24 --skip-existing
+cd frontend
+node scripts/macro-smoke.mjs
+```
+
+Часові ряди збираються щодня за 17:23 UTC, останні бюлетені — щовівторка за 18:46 UTC, а імпорт історичних бюлетенів продовжується в будні за 19:38 UTC. GitHub запускає `schedule` із default branch. Повторний запуск продовжує історичне завантаження за збереженими URL, а останні бюлетені періодично перечитуються. Блокування PostgreSQL запобігає паралельним запускам того самого завдання. Наступний запуск позначає перерваний запуск, `collection_runs` зберігає його результат, `source_health` показує помилки й час останнього успішного отримання. Після 72 годин без успішного оновлення статус даних позначається як застарілий. FRASER опитується із затримкою щонайменше 10 секунд між запитами. У BLS API запит охоплює не більше десяти років.
+
+Перемикачі джерела застосовуються з наступного запиту сторінки/API або перед наступним запитом збирача. Команда для адміністратора вимикає всі три канали.
+
+```sql
+UPDATE cmr_macro.data_sources
+SET collection_enabled = false, site_enabled = false, api_enabled = false
+WHERE source_id = 'bls';
+```
+
+Для точкового вимкнення змініть потрібний із цих прапорців. Права на використання та доступність рівнів FREE/PREMIUM контролюються в тій самій таблиці. Дані й попередні ревізії зберігаються в базі.
+
+API документується через `/api/v1/macro/openapi.json`. FREE має ліміти 30 запитів за хвилину й 1 000 на день, PREMIUM — 120 і 10 000. Це поточні квоти окремих ключів рівнів, спільні для серверів, підключених до тієї ж бази. Оплата й видача ключів окремим клієнтам належать до наступного етапу.
