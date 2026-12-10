@@ -104,13 +104,21 @@ def test_archived_vintages_stay_independent_and_limits_are_atomic(database):
         seed_indicators(cursor)
         retrieved = datetime(2026, 1, 1, tzinfo=timezone.utc)
         for published, value, report in [("2025-01-05", 195, "2024-12-01"), ("2024-12-10", 190, "2024-11-01")]:
-            document = save_document(cursor, "news_release", f"https://example.test/{published}", str(value).encode(), retrieved)
+            path = datetime.fromisoformat(published).strftime("empsit_%m%d%Y.pdf")
+            document = save_document(cursor, "news_release", f"https://www.dol.gov/newsroom/economicdata/{path}", str(value).encode(), retrieved)
             cursor.execute(
                 """INSERT INTO cmr_macro.economic_releases
                    (source_id, indicator, reference_month, report_month, value, published_on, document_id, locator)
                    VALUES ('bls','nonfarm_payrolls','2024-11-01',%s,%s,%s,%s,'Test publication')""",
                 (report, value, published, document),
             )
+        blocked = save_document(cursor, "news_release", "https://fraser.stlouisfed.org/files/docs/example.pdf", b"unapproved", retrieved)
+        cursor.execute(
+            """INSERT INTO cmr_macro.economic_releases
+               (source_id, indicator, reference_month, report_month, value, published_on, document_id, locator)
+               VALUES ('bls','nonfarm_payrolls','2024-11-01','2024-11-01',999,'2024-12-09',%s,'Test publication')""",
+            (blocked,),
+        )
         cursor.execute("SELECT value, vintage_kind FROM cmr_macro.visible_releases WHERE channel = 'free' ORDER BY published_on")
         assert [(int(value), kind) for value, kind in cursor.fetchall()] == [(190, "first_release"), (195, "official_vintage")]
         cursor.execute("SELECT previous_value, value FROM cmr_macro.visible_revisions WHERE channel = 'free' AND vintage_kind = 'official_release'")

@@ -106,10 +106,18 @@ def save_releases(connection, directory: Path) -> dict:
             ]
             result = execute_values(
                 cursor,
-                """INSERT INTO cmr_macro.economic_releases
+                """INSERT INTO cmr_macro.economic_releases AS existing
                    (source_id, indicator, reference_month, report_month, value, published_on, published_at,
                     document_id, locator)
-                   VALUES %s ON CONFLICT DO NOTHING RETURNING id""",
+                   VALUES %s
+                   ON CONFLICT (source_id, indicator, reference_month, published_on, value)
+                   DO UPDATE SET report_month = excluded.report_month, published_at = excluded.published_at,
+                       document_id = excluded.document_id, locator = excluded.locator
+                   WHERE EXISTS (
+                       SELECT 1 FROM cmr_macro.source_documents d WHERE d.id = existing.document_id
+                         AND NOT cmr_macro.approved_release_url(d.url)
+                   )
+                   RETURNING id""",
                 values, fetch=True,
             )
         counts["parsed"] += 1
@@ -132,7 +140,8 @@ def archives(connection, args, still_enabled) -> tuple[str, dict, str | None]:
         if not args.fetch:
             return save_releases(connection, directory)
         download = download_archive(directory, args.start, args.end, limit=args.limit,
-                                    should_continue=still_enabled, known_item_urls=known_urls)
+                                    should_continue=still_enabled, known_item_urls=known_urls,
+                                    extra_urls=tuple(args.url))
         return {**save_releases(connection, directory), "download": download}
 
     if args.directory:
@@ -142,7 +151,8 @@ def archives(connection, args, still_enabled) -> tuple[str, dict, str | None]:
             counts = collect_into(Path(directory))
     if counts["parsed"] == 0 and not (args.skip_existing and counts.get("download", {}).get("cached") and not counts["failed"]):
         return "failed", counts, "no_verified_releases"
-    if counts["failed"] or counts["partial"] or counts.get("download", {}).get("failed"):
+    download = counts.get("download", {})
+    if counts["failed"] or counts["partial"] or download.get("failed") or download.get("unavailable_catalogs"):
         return "partial", counts, "archive_gaps"
     return "success", counts, None
 
@@ -200,9 +210,12 @@ def main() -> int:
     press.add_argument("--end", type=date.fromisoformat, default=now().date())
     press.add_argument("--limit", type=int, default=24)
     press.add_argument("--skip-existing", action="store_true", help="Resume a historical backfill with stored discovery URLs")
+    press.add_argument("--url", action="append", default=[], help="Additional official PDF URL to fetch")
     args = parser.parse_args()
     if args.job == "archives" and not args.fetch and not args.directory:
         parser.error("archives requires --fetch or --directory")
+    if args.job == "archives" and args.url and not args.fetch:
+        parser.error("--url requires --fetch")
     database_url = os.environ.get("CMR_MACRO_COLLECTOR_DATABASE_URL")
     if not database_url:
         emit({"status": "failed", "error": "CMR_MACRO_COLLECTOR_DATABASE_URL is missing"}, error=True)

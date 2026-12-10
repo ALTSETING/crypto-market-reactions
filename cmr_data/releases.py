@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
 
-from cmr_data.archive_sources import MONTHS, official_pdf
+from cmr_data.archive_sources import MONTHS, archive_item
 from cmr_data.indicators import HISTORY_START, months_before
 
 SHORT_MONTHS = {name.lower(): number for number, name in enumerate(month_abbr) if name}
@@ -65,13 +65,15 @@ def pdf_text(payload: bytes) -> str:
 
 
 def read_release(payload: bytes, metadata: dict) -> Release:
-    url = metadata["url"]
-    if not official_pdf(url) or not payload.startswith(b"%PDF-"):
+    item = archive_item(metadata["url"])
+    if not item or item.family != metadata["family"] or not payload.startswith(b"%PDF-"):
         raise ValueError("Unrecognized archive document")
     if metadata.get("sha256") and hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
         raise ValueError("Archive PDF hash changed")
     observed_at = datetime.fromisoformat(metadata["retrieved_at"])
     release = parse_release(metadata["family"], pdf_text(payload), observed_at)
+    if release.published_on != item.issue_date:
+        raise ValueError("Archive filename date disagrees with the document")
     if metadata["expected_month"] and str(release.report_month) != metadata["expected_month"]:
         raise ValueError("Archive catalog month disagrees with the document")
     return release

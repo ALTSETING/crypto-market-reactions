@@ -45,9 +45,18 @@ INSERT INTO cmr_macro.data_sources (
     'Monthly releases; daily collection', '2017-01-01', ARRAY['collect', 'free_display', 'redistribute'],
     true, true, true, true, true,
     ARRAY['https://www.bls.gov/opub/copyright-information.htm', 'https://www.bls.gov/developers/termsOfService.htm',
-          'https://www.bls.gov/developers/api_faqs.htm'],
+          'https://www.bls.gov/developers/api_faqs.htm', 'https://www.dol.gov/general/aboutdol/copyright'],
     'BLS.gov cannot vouch for the data or analyses derived from these data after the data have been retrieved from BLS.gov.',
     'Official BLS statistics. Cite the source and retrieval timestamp. CMR labels calculations separately.'
+) ON CONFLICT (source_id) DO NOTHING;
+
+INSERT INTO cmr_macro.data_sources (
+    source_id, name, url, data_type, update_frequency, history_start, terms_urls, disclaimer, rights_note
+) VALUES (
+    'fraser', 'Federal Reserve Archival System for Economic Research', 'https://fraser.stlouisfed.org/',
+    'Historical archive', 'Collection disabled', '2017-01-01',
+    ARRAY['https://fraser.stlouisfed.org/terms-of-use'], '',
+    'Automated collection and commercial use require separate authorization. Ineligible for site and API use.'
 ) ON CONFLICT (source_id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS cmr_macro.economic_indicators (
@@ -158,6 +167,14 @@ CREATE TABLE IF NOT EXISTS cmr_macro.economic_revisions (
 CREATE INDEX IF NOT EXISTS cmr_revisions_by_month
     ON cmr_macro.economic_revisions (reference_month DESC, indicator, source_id, observed_at);
 
+CREATE OR REPLACE FUNCTION cmr_macro.approved_release_url(url text)
+RETURNS boolean
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT url ~ '^https://www[.](bls[.]gov/news[.]release/archives/|dol[.]gov/newsroom/economicdata/)(cpi|empsit|ppi|jolts)_[0-9]{8}[.]pdf$'
+$$;
+
 CREATE OR REPLACE VIEW cmr_macro.visible_sources AS
 SELECT s.source_id, s.name, s.url, s.data_type, s.update_frequency, s.history_start, s.allowed_uses,
        s.free_eligible, s.premium_eligible, s.terms_urls, s.disclaimer, s.rights_note,
@@ -206,7 +223,8 @@ SELECT r.id, r.source_id, r.indicator, r.reference_month, r.report_month, r.valu
        i.channel
 FROM cmr_macro.economic_releases r
 JOIN cmr_macro.visible_indicators i ON (i.source_id, i.code) = (r.source_id, r.indicator)
-JOIN cmr_macro.source_documents d ON d.id = r.document_id;
+JOIN cmr_macro.source_documents d ON d.id = r.document_id
+WHERE cmr_macro.approved_release_url(d.url);
 
 CREATE OR REPLACE VIEW cmr_macro.visible_revisions AS
 WITH official AS (
@@ -299,14 +317,17 @@ REVOKE ALL ON ALL TABLES IN SCHEMA cmr_macro FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA cmr_macro FROM PUBLIC;
 REVOKE ALL ON FUNCTION cmr_macro.consume_rate_limit(text, integer, integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION cmr_macro.lock_collectable_source(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION cmr_macro.approved_release_url(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION cmr_macro.consume_rate_limit(text, integer, integer) TO cmr_macro_reader;
 GRANT EXECUTE ON FUNCTION cmr_macro.lock_collectable_source(text) TO cmr_macro_collector;
+GRANT EXECUTE ON FUNCTION cmr_macro.approved_release_url(text) TO cmr_macro_reader, cmr_macro_collector;
 GRANT SELECT ON cmr_macro.visible_sources, cmr_macro.visible_indicators, cmr_macro.visible_observations,
     cmr_macro.visible_releases, cmr_macro.visible_revisions TO cmr_macro_reader;
 GRANT SELECT ON cmr_macro.data_sources TO cmr_macro_collector;
 GRANT SELECT, INSERT ON cmr_macro.source_documents, cmr_macro.economic_releases,
     cmr_macro.economic_revisions TO cmr_macro_collector;
 GRANT UPDATE (discovery_url) ON cmr_macro.source_documents TO cmr_macro_collector;
+GRANT UPDATE (report_month, published_at, document_id, locator) ON cmr_macro.economic_releases TO cmr_macro_collector;
 GRANT SELECT, INSERT, UPDATE ON cmr_macro.economic_indicators, cmr_macro.economic_observations,
     cmr_macro.collection_runs, cmr_macro.source_health TO cmr_macro_collector;
 GRANT SELECT, DELETE ON cmr_macro.rate_limit_buckets TO cmr_macro_collector;

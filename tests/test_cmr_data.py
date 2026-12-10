@@ -7,6 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from cmr_data.archive_sources import official_pdf
 from cmr_data.bls import SERIES, normalize, save_snapshot
 from cmr_data.indicators import INDICATORS_BY_CODE, calculate, months_before
 from cmr_data.releases import parse_release
@@ -133,6 +134,13 @@ from +48,000 to -17,000, and the change for January was revised down by 4,000, f
         release = parse_release("empsit", text, OBSERVED)
         payrolls = {value.reference_month: value.value for value in release.values if value.indicator == "nonfarm_payrolls"}
         self.assertEqual(payrolls, {date(2025, 12, 1): -17, date(2026, 1, 1): 126, date(2026, 2, 1): -92})
+
+    def test_release_documents_use_only_approved_official_origins(self):
+        self.assertTrue(official_pdf("https://www.bls.gov/news.release/archives/jolts_12012026.pdf"))
+        self.assertTrue(official_pdf("https://www.dol.gov/newsroom/economicdata/cpi_12102026.pdf"))
+        self.assertFalse(official_pdf("https://fraser.stlouisfed.org/files/docs/releases/jolts/jolts_20170316.pdf"))
+        self.assertFalse(official_pdf("https://www.dol.gov/newsroom/economicdata/cpi_02312026.pdf"))
+        self.assertFalse(official_pdf("https://www.bls.gov.example.test/news.release/archives/jolts_12012026.pdf"))
 
     def test_duplicate_and_invalid_values_rejected(self):
         payload = fixture()
