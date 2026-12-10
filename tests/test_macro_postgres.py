@@ -119,6 +119,13 @@ def test_archived_vintages_stay_independent_and_limits_are_atomic(database):
                VALUES ('bls','nonfarm_payrolls','2024-11-01','2024-11-01',999,'2024-12-09',%s,'Test publication')""",
             (blocked,),
         )
+        vintage = save_document(cursor, "ces_vintage", "https://www.bls.gov/web/empsit/cesvin00.xlsx", b"workbook", retrieved)
+        cursor.execute(
+            """INSERT INTO cmr_macro.economic_releases
+               (source_id, indicator, reference_month, report_month, value, published_on, document_id, locator)
+               VALUES ('bls','nonfarm_payrolls','2024-11-01','2024-12-01',123,'2025-01-05',%s,'Test vintage')""",
+            (vintage,),
+        )
         cursor.execute("SELECT value, vintage_kind FROM cmr_macro.visible_releases WHERE channel = 'free' ORDER BY published_on")
         assert [(int(value), kind) for value, kind in cursor.fetchall()] == [(190, "first_release"), (195, "official_vintage")]
         cursor.execute("SELECT previous_value, value FROM cmr_macro.visible_revisions WHERE channel = 'free' AND vintage_kind = 'official_release'")

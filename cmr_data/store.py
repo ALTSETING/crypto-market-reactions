@@ -37,7 +37,7 @@ def can_collect(cursor, *, lock: bool = False) -> bool:
 
 
 def start_run(cursor, job: str) -> int | None:
-    cursor.execute("SELECT pg_try_advisory_lock(%s)", (COLLECTOR_LOCK + int(job == "archives"),))
+    cursor.execute("SELECT pg_try_advisory_lock(%s)", (COLLECTOR_LOCK + int(job != "timeseries"),))
     if not cursor.fetchone()[0]:
         return None
     cursor.execute(

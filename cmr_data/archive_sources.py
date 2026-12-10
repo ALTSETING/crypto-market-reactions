@@ -101,7 +101,7 @@ class Download:
             raise ValueError("Archive response exceeds the configured size limit")
         return content
 
-    def __call__(self, url: str) -> bytes:
+    def __call__(self, url: str, *, limit: int = MAX_DOCUMENT) -> bytes:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         if origin not in ARCHIVE_PATHS:
@@ -121,7 +121,7 @@ class Download:
             raise ValueError("Archive URL disallowed by robots.txt")
         rates = policy.request_rate(USER_AGENT)
         delay = max(1, policy.crawl_delay(USER_AGENT) or 0, rates.seconds / rates.requests if rates else 0)
-        return self.fetch(url, delay, MAX_DOCUMENT)
+        return self.fetch(url, delay, limit)
 
 
 def catalog_items(download: Download, url: str, start: date, end: date) -> list[ArchiveItem]:

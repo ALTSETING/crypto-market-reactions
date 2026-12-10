@@ -1,3 +1,5 @@
+defusedxml==0.7.1
+openpyxl==3.1.5
 psycopg2-binary==2.9.13
 pypdf==7.3.1
 tzdata

@@ -19,6 +19,7 @@ import psycopg2
 from psycopg2.extras import execute_values
 from cmr_data.archive_sources import download_archive
 from cmr_data.bls import fetch_bls, normalize, validate_years
+from cmr_data.ces_vintage import collect_vintages
 from cmr_data.indicators import HISTORY_START
 from cmr_data.releases import EXPECTED, read_archive_document
 from cmr_data.store import (
@@ -181,6 +182,10 @@ def execute(connection, args) -> int:
         if still_enabled():
             if args.job == "archives":
                 status, counts, error_code = archives(connection, args, still_enabled)
+            elif args.job == "vintages":
+                counts = collect_vintages(connection, still_enabled)
+                incomplete = counts["pending_issues"] or counts["conflicts"]
+                status, error_code = ("partial", "ces_vintage_gaps") if incomplete else ("success", None)
             else:
                 snapshots = load_snapshots(args, still_enabled)
                 with connection, connection.cursor() as cursor:
@@ -211,6 +216,7 @@ def main() -> int:
     series.add_argument("--start-year", type=int, default=HISTORY_START.year - 1)
     series.add_argument("--end-year", type=int, default=now().year)
     series.add_argument("--snapshot", action="append", type=Path, help="Reimport a verified local capture")
+    commands.add_parser("vintages", help="Import published CES vintages using verified Employment Situation issues")
     press = commands.add_parser("archives")
     press.add_argument("--directory", type=Path)
     press.add_argument("--fetch", action="store_true")

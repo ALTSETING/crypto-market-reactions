@@ -4,11 +4,15 @@ import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+from openpyxl import Workbook
+
 from cmr_data.archive_sources import official_pdf
 from cmr_data.bls import SERIES, normalize, save_snapshot
+from cmr_data.ces_vintage import read_vintages
 from cmr_data.indicators import INDICATORS_BY_CODE, calculate, months_before
 from cmr_data.releases import parse_release
 from cmr_data.sources import Use, require_use
@@ -141,6 +145,22 @@ from +48,000 to -17,000, and the change for January was revised down by 4,000, f
         self.assertFalse(official_pdf("https://fraser.stlouisfed.org/files/docs/releases/jolts/jolts_20170316.pdf"))
         self.assertFalse(official_pdf("https://www.dol.gov/newsroom/economicdata/cpi_02312026.pdf"))
         self.assertFalse(official_pdf("https://www.bls.gov.example.test/news.release/archives/jolts_12012026.pdf"))
+
+    def test_ces_workbook_keeps_published_revisions_and_cell_provenance(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "OTM Data"
+        sheet.append([])
+        sheet.append(["Relating to Period", None, "Jan_17", "Feb_17", "Mar_17"])
+        for column, value in {"A": datetime(2017, 3, 1), "C": 182, "D": "Unavailable", "E": 98}.items():
+            sheet[f"{column}7"] = value
+        identity = workbook.create_sheet("Last Modified Date")
+        identity.append(["Total nonfarm (0000000000)"])
+        identity.append(["(Seasonally Adjusted)"])
+        payload = BytesIO()
+        workbook.save(payload)
+        workbook.close()
+        self.assertEqual(read_vintages(payload.getvalue()), [(date(2017, 3, 1), date(2017, 1, 1), 182, "OTM Data!C7")])
 
     def test_duplicate_and_invalid_values_rejected(self):
         payload = fixture()

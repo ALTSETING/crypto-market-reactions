@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS cmr_macro.economic_indicators (
 CREATE TABLE IF NOT EXISTS cmr_macro.source_documents (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     source_id text REFERENCES cmr_macro.data_sources NOT NULL,
-    kind text NOT NULL CHECK (kind IN ('api_snapshot', 'news_release')),
+    kind text NOT NULL,
     url text NOT NULL,
     sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     retrieved_at timestamptz NOT NULL,
@@ -83,25 +83,31 @@ CREATE TABLE IF NOT EXISTS cmr_macro.source_documents (
     UNIQUE (source_id, url, sha256),
     UNIQUE (source_id, id)
 );
+ALTER TABLE cmr_macro.source_documents DROP CONSTRAINT IF EXISTS source_documents_kind_check;
+ALTER TABLE cmr_macro.source_documents ADD CONSTRAINT source_documents_kind_check
+    CHECK (kind IN ('api_snapshot', 'news_release', 'ces_vintage'));
 ALTER TABLE cmr_macro.source_documents ADD COLUMN IF NOT EXISTS discovery_url text;
 CREATE INDEX IF NOT EXISTS cmr_documents_discovery_url ON cmr_macro.source_documents (source_id, discovery_url);
 
 CREATE TABLE IF NOT EXISTS cmr_macro.collection_runs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     source_id text REFERENCES cmr_macro.data_sources NOT NULL,
-    job text NOT NULL CHECK (job IN ('timeseries', 'archives')),
+    job text NOT NULL,
     status text NOT NULL CHECK (status IN ('running', 'success', 'failed', 'skipped', 'partial')),
     started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     finished_at timestamptz,
     counts jsonb NOT NULL DEFAULT '{}',
     error_code text
 );
+ALTER TABLE cmr_macro.collection_runs DROP CONSTRAINT IF EXISTS collection_runs_job_check;
+ALTER TABLE cmr_macro.collection_runs ADD CONSTRAINT collection_runs_job_check
+    CHECK (job IN ('timeseries', 'archives', 'vintages'));
 CREATE INDEX IF NOT EXISTS cmr_collection_runs_source_time
     ON cmr_macro.collection_runs (source_id, job, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS cmr_macro.source_health (
     source_id text REFERENCES cmr_macro.data_sources NOT NULL,
-    job text NOT NULL CHECK (job IN ('timeseries', 'archives')),
+    job text NOT NULL,
     status text NOT NULL CHECK (status IN ('success', 'failed', 'skipped', 'partial')),
     last_attempt_at timestamptz NOT NULL,
     last_success_at timestamptz,
@@ -109,6 +115,9 @@ CREATE TABLE IF NOT EXISTS cmr_macro.source_health (
     error_code text,
     PRIMARY KEY (source_id, job)
 );
+ALTER TABLE cmr_macro.source_health DROP CONSTRAINT IF EXISTS source_health_job_check;
+ALTER TABLE cmr_macro.source_health ADD CONSTRAINT source_health_job_check
+    CHECK (job IN ('timeseries', 'archives', 'vintages'));
 
 CREATE TABLE IF NOT EXISTS cmr_macro.economic_observations (
     source_id text NOT NULL,
@@ -174,6 +183,7 @@ LANGUAGE sql IMMUTABLE STRICT
 SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT url ~ '^https://www[.](bls[.]gov/news[.]release/archives/|dol[.]gov/newsroom/economicdata/)(cpi|empsit|ppi|jolts)_[0-9]{8}[.]pdf$'
+           OR url = 'https://www.bls.gov/web/empsit/cesvin00.xlsx'
 $$;
 
 CREATE OR REPLACE VIEW cmr_macro.visible_sources AS
@@ -225,7 +235,14 @@ SELECT r.id, r.source_id, r.indicator, r.reference_month, r.report_month, r.valu
 FROM cmr_macro.economic_releases r
 JOIN cmr_macro.visible_indicators i ON (i.source_id, i.code) = (r.source_id, r.indicator)
 JOIN cmr_macro.source_documents d ON d.id = r.document_id
-WHERE cmr_macro.approved_release_url(d.url);
+WHERE cmr_macro.approved_release_url(d.url)
+  AND (d.kind <> 'ces_vintage' OR NOT EXISTS (
+      SELECT 1 FROM cmr_macro.economic_releases p
+      JOIN cmr_macro.source_documents press ON press.id = p.document_id
+      WHERE (p.source_id, p.indicator, p.reference_month, p.published_on) =
+            (r.source_id, r.indicator, r.reference_month, r.published_on)
+        AND press.kind = 'news_release' AND cmr_macro.approved_release_url(press.url)
+  ));
 
 CREATE OR REPLACE VIEW cmr_macro.visible_revisions AS
 WITH official AS (
