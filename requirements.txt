@@ -8,7 +8,7 @@ requests
 remotezip>=0.12.3
 aiohttp
 sqlalchemy>=2.0
-psycopg2-binary
+-r requirements-macro.txt
 alembic
 tiktoken>=0.9
 openai>=2.0

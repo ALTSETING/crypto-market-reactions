@@ -7,6 +7,8 @@ const forbidden = [
   "SUPABASE_SECRET_KEY",
   "SUPABASE_SERVICE_ROLE",
   "OPENAI_API_KEY",
+  "CMR_MACRO_FREE_API_KEY",
+  "CMR_MACRO_PREMIUM_API_KEY",
   "service_role",
   "postgresql://",
   "postgres://",
@@ -17,6 +19,9 @@ const configuredSecrets = [
   process.env.SUPABASE_SERVICE_ROLE_KEY,
   process.env.DATABASE_URL,
   process.env.OPENAI_API_KEY,
+  process.env.CMR_MACRO_READ_DATABASE_URL,
+  process.env.CMR_MACRO_FREE_API_KEY,
+  process.env.CMR_MACRO_PREMIUM_API_KEY,
 ].filter((value) => typeof value === "string" && value.length >= 16);
 
 async function filesBelow(directory) {

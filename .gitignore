@@ -55,3 +55,6 @@ reports/*retry_output*.jsonl
 # One-off local production diagnostics are preserved locally but are not
 # release source.
 scripts/database/diagnose_release_copy.py
+
+# Private CMR commercial capture archives
+data/cmr_commercial/

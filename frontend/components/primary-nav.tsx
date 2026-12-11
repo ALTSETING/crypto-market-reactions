@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 const links = [
   { href: "/", label: "Home" },
   { href: "/events", label: "Events" },
+  { href: "/macro", label: "Macro Economics" },
   { href: "/ai", label: "AI Research" },
 ] as const;
 
@@ -22,11 +23,13 @@ export function PrimaryNav() {
         return (
           <Link
             aria-current={active ? "page" : undefined}
+            aria-label={href === "/macro" ? label : undefined}
             className={`min-h-10 rounded-xl px-2.5 py-2 font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-emerald-400 sm:px-3.5 ${active ? "bg-emerald-400/10 text-emerald-300" : "text-slate-400 hover:text-white"}`}
             href={href}
             key={href}
+            prefetch={href === "/macro" ? false : undefined}
           >
-            {label}
+            {href === "/macro" ? <><span className="sm:hidden">Macro</span><span className="hidden sm:inline">{label}</span></> : label}
           </Link>
         );
       })}
