@@ -12,11 +12,20 @@ from psycopg2 import sql
 from psycopg2.extensions import make_dsn
 
 from cmr_data.bls import SERIES, normalize
+from cmr_data.indicators import INDICATORS
 from cmr_data.store import (
     can_collect, finish_run, save_document, save_snapshot_rows, seed_indicators, start_run,
 )
 
 MIGRATION = Path(__file__).resolve().parents[1] / "database/migrations/010_cmr_macro.sql"
+LIVE_MIGRATION = MIGRATION.with_name("011_cmr_live.sql")
+
+
+class TestDatabaseDsn(str):
+    __test__ = False
+
+    def __repr__(self):
+        return "<disposable PostgreSQL connection>"
 
 
 @pytest.fixture(scope="module")
@@ -37,9 +46,11 @@ def database():
                 cursor.execute("INSERT INTO public.events VALUES ('legacy', 'Historical event')")
                 for _ in range(2):
                     cursor.execute(MIGRATION.read_text(encoding="utf-8"))
+                for _ in range(2):
+                    cursor.execute(LIVE_MIGRATION.read_text(encoding="utf-8"))
                 cursor.execute("SELECT event_id, title FROM public.events")
                 assert cursor.fetchall() == [("legacy", "Historical event")]
-            yield test_dsn
+            yield TestDatabaseDsn(test_dsn)
         finally:
             with admin.cursor() as cursor:
                 cursor.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
@@ -67,7 +78,7 @@ def test_snapshot_replay_revision_recovery_and_access_gates(database):
             seed_indicators(cursor)
             assert can_collect(cursor, lock=True)
             first = snapshot(12)
-            assert save_snapshot_rows(cursor, [first])["upserts"] == 36
+            assert save_snapshot_rows(cursor, [first])["upserts"] == 2 * (len(SERIES) + len(INDICATORS))
             assert save_snapshot_rows(cursor, [first])["upserts"] == 0
             assert save_snapshot_rows(cursor, [snapshot(13, "106")])["revisions"] > 0
             assert save_snapshot_rows(cursor, [first])["revisions"] == 0

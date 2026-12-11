@@ -110,10 +110,50 @@ def save_document(cursor, kind: str, url: str, raw: bytes, received_at: datetime
     cursor.execute(
         """INSERT INTO cmr_macro.source_documents
              (source_id, url, sha256, kind, retrieved_at, payload_gzip, discovery_url)
-           VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+           VALUES (%s, %s, %s, %s, %s, %s, %s)
+           ON CONFLICT (source_id, url, sha256) DO UPDATE
+           SET discovery_url = coalesce(source_documents.discovery_url, excluded.discovery_url)
+           RETURNING id""",
         (*identity, kind, received_at, gzip.compress(raw, compresslevel=4, mtime=0), discovery_url),
     )
     return cursor.fetchone()[0]
+
+
+def save_release_values(cursor, release, document_id: int) -> int:
+    values = [
+        (SOURCE, row.indicator, row.reference_month, release.report_month, row.value,
+         release.published_on, release.published_at, document_id, row.locator,
+         release.first_publication_evidence(row), False)
+        for row in release.values
+    ]
+    values.extend(
+        (SOURCE, row.indicator, row.reference_month, release.report_month, row.value,
+         release.corrected_on, None, document_id, f"{row.locator} · BLS correction", None, True)
+        for row in release.corrections
+    )
+    result = execute_values(
+        cursor,
+        """INSERT INTO cmr_macro.economic_releases AS existing
+           (source_id, indicator, reference_month, report_month, value, published_on, published_at,
+            document_id, locator, first_publication_evidence, is_correction)
+           VALUES %s
+           ON CONFLICT (source_id, indicator, reference_month, published_on, value)
+           DO UPDATE SET report_month = excluded.report_month, published_at = excluded.published_at,
+               document_id = excluded.document_id, locator = excluded.locator, is_correction = excluded.is_correction,
+               first_publication_evidence = coalesce(excluded.first_publication_evidence, existing.first_publication_evidence)
+           WHERE (excluded.first_publication_evidence IS NOT NULL AND existing.first_publication_evidence IS NULL)
+              OR EXISTS (
+                SELECT 1 FROM cmr_macro.source_documents old_doc, cmr_macro.source_documents new_doc
+                WHERE old_doc.id = existing.document_id AND new_doc.id = excluded.document_id
+                  AND (NOT cmr_macro.approved_release_url(old_doc.url)
+                    OR (old_doc.url LIKE 'https://www.bls.gov/news.release/pdf/%%'
+                      AND new_doc.url NOT LIKE 'https://www.bls.gov/news.release/pdf/%%'
+                      AND excluded.published_at IS NOT DISTINCT FROM existing.published_at))
+              )
+           RETURNING id""",
+        values, fetch=True,
+    )
+    return len(result)
 
 
 def snapshot_rows(cursor, snapshots: list[dict]) -> tuple[list[tuple], dict]:

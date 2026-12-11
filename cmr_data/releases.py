@@ -12,6 +12,7 @@ from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
+from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
 from pypdf import PdfReader
@@ -63,6 +64,8 @@ class Release:
     published_on: date
     published_at: datetime | None
     values: tuple[PublishedValue, ...]
+    corrected_on: date | None = None
+    corrections: tuple[PublishedValue, ...] = ()
 
     def first_publication_evidence(self, row: PublishedValue) -> str | None:
         indicators = COMBINED_ISSUES.get((self.family, self.published_on, self.report_month), ())
@@ -93,35 +96,50 @@ def plain_release_text(text: str) -> str:
     return text.translate(glyphs | {0x87: "•", 0xB1: "–"})
 
 
-def read_release(payload: bytes, metadata: dict) -> Release:
-    item = archive_item(metadata["url"])
-    if not item or item.family != metadata["family"] or not payload.startswith(b"%PDF-"):
-        raise ValueError("Unrecognized archive document")
-    if metadata.get("sha256") and hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
-        raise ValueError("Archive PDF hash changed")
-    observed_at = datetime.fromisoformat(metadata["retrieved_at"])
+def read_release_pdf(payload: bytes, family: str, observed_at: datetime, *, detailed: bool = False) -> Release:
+    if not payload.startswith(b"%PDF-"):
+        raise ValueError("Unrecognized release document")
     pages = PdfReader(BytesIO(payload)).pages
-    limit = {"cpi": 3, "ppi": 1, "empsit": 7, "jolts": 7}[item.family]
+    limit = {"cpi": 3, "ppi": 1, "empsit": 7, "jolts": 7}[family]
     layout = "\n\f\n".join(page.extract_text(extraction_mode="layout") for page in pages[:limit])
     try:
-        release = parse_release(item.family, layout, observed_at)
+        release = parse_release(family, layout, observed_at)
     except ValueError as error:
         try:
             excerpt = plain_release_text(pages[0].extract_text())
-            release = parse_release(item.family, excerpt, observed_at)
+            release = parse_release(family, excerpt, observed_at)
         except ValueError:
             raise error from None
-    if item.family == "empsit" and release.report_month >= HISTORY_START:
+    if family == "empsit" and release.report_month >= HISTORY_START:
         if not any(row.locator.startswith("Employment Situation Summary Table B") for row in release.values):
             text = layout + "\n\f\n" + "\n\f\n".join(
                 page.extract_text(extraction_mode="layout") for page in pages[limit:limit + 4]
             )
             try:
-                extra = parse_release(item.family, text, observed_at)
+                extra = parse_release(family, text, observed_at)
             except ValueError:
                 extra = release
             if len(extra.values) >= len(release.values):
                 release = extra
+    if detailed and family == "ppi" and release.report_month >= date(2021, 11, 1):
+        for page in pages[5:21]:
+            details = ppi_table_values(page.extract_text(extraction_mode="layout"), release.report_month)
+            if details:
+                original = {value.reference_month: value.value for value in release.values}
+                if all(value.reference_month not in original or original[value.reference_month] == value.value for value in details):
+                    extra = tuple(value for value in details if value.reference_month not in original)
+                    release = Release(family, release.report_month, release.published_on, release.published_at, release.values + extra)
+                break
+    return release
+
+
+def read_release(payload: bytes, metadata: dict) -> Release:
+    item = archive_item(metadata["url"])
+    if not item or item.family != metadata["family"]:
+        raise ValueError("Unrecognized archive document")
+    if metadata.get("sha256") and hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
+        raise ValueError("Archive PDF hash changed")
+    release = read_release_pdf(payload, item.family, datetime.fromisoformat(metadata["retrieved_at"]), detailed=True)
     if release.published_on != item.issue_date:
         raise ValueError("Archive filename date disagrees with the document")
     if metadata["expected_month"] and str(release.report_month) != metadata["expected_month"]:
@@ -174,13 +192,21 @@ def parse_release(family: str, text: str, retrieved_at: datetime) -> Release:
         if clock[4].upper() in {"ET", local.tzname()}:
             published_at = local.astimezone(timezone.utc)
     values = EXTRACT[family](text[heading.end():], report_month) if report_month >= HISTORY_START else []
+    corrected_on, corrections = None, ()
     if family == "empsit" and "correctedchangeintotalnonfarmemployment" in compact(header).lower():
         # A reissued document may retain the original embargo header even
         # though the corrected payroll values were published on a later date.
+        correction = re.search(rf"On{DATE_TEXT},BLScorrectederrors", compact(header), flags=re.I)
+        if correction:
+            corrected_on = date(int(correction[3]), MONTHS[correction[1].lower()], int(correction[2]))
+            if published_on < corrected_on <= retrieved_at.date():
+                corrections = tuple(value for value in values if value.indicator == "nonfarm_payrolls"
+                                    and value.reference_month >= months_before(report_month, 2)
+                                    and value.locator.startswith("Employment Situation Summary Table B"))
         values = [value for value in values if value.indicator != "nonfarm_payrolls"]
     if not values and report_month >= HISTORY_START:
         raise ValueError("No verifiable numeric values in the release")
-    return Release(family, report_month, published_on, published_at, tuple(values))
+    return Release(family, report_month, published_on, published_at, tuple(values), corrected_on, corrections)
 
 
 def table_body(text: str, heading: str, length: int) -> str:
@@ -354,6 +380,34 @@ def ppi_values(text: str, report: date) -> list[PublishedValue]:
             )
             result.extend(values_for("ppi_mom", [prior], [value], "PPI release summary · SA previous-month value"))
     return result
+
+
+def ppi_table_values(text: str, report: date) -> list[PublishedValue]:
+    text = normalize("NFKC", text)
+    if not re.search(r"Table 1\.\s*Producer price index percentage changes and weights for Final Demand", text, re.I):
+        return []
+    if not re.search(rf"\[\s*{month_name[report.month]}\s+{report.year}\s*\]", text, re.I):
+        return []
+    row = re.search(r"^[ \t]*Final demand[ \t]*(?:\.[ \t]?){3,}[ \t]{2,}(FD\s+4\s+[^\n]+)", text, re.M | re.I)
+    if not row:
+        return []
+    prefix = text[:row.start()]
+    if not re.search(r"Seasonally adjusted 1-month percent change", prefix, re.I):
+        return []
+    # Since November 2021 the SA section reports five monthly changes.
+    # Check the four adjacent headings after the first column's wrapped label.
+    dates = [months_before(report, lag) for lag in (4, 3, 2, 1, 0)]
+    names = "|".join(HEADER_MONTHS)
+    pairs = re.findall(rf"\b({names})\.?\s*to\s*({names})(?:\.|p|\s|$)", prefix, re.I)
+    months = [(HEADER_MONTHS[left.lower()], HEADER_MONTHS[right.lower()]) for left, right in pairs]
+    expected = [(left.month, right.month) for left, right in zip(dates, dates[1:])]
+    cells = row[1].split()
+    if months[-4:] != expected or len(cells) != 9:
+        return []
+    if any(cell not in MISSING and not re.fullmatch(NUMBER, cell) for cell in cells[-5:]):
+        return []
+    values = [None if cell in MISSING else number(cell) for cell in cells[-5:]]
+    return values_for("ppi_mom", dates, values, "PPI Table 1 · FD 4 seasonally adjusted monthly change")
 
 
 def jolts_values(text: str, report: date) -> list[PublishedValue]:

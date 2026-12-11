@@ -86,6 +86,12 @@ export default async function MacroPage({ searchParams }: Props) {
             {dashboard.summaries.map((entry) => {
               const key = `${entry.source_id}:${entry.code}`;
               const active = seriesKey === key;
+              const official = entry.first_release_month !== null && (
+                entry.reference_month === null || entry.first_release_month > entry.reference_month ||
+                (entry.first_release_month === entry.reference_month && entry.value === null)
+              );
+              const month = official ? entry.first_release_month : entry.reference_month;
+              const value = official ? entry.first_release_value : entry.value;
               return (
                 <Link
                   aria-current={active ? "true" : undefined}
@@ -93,10 +99,10 @@ export default async function MacroPage({ searchParams }: Props) {
                   href={macroLink(key, range)} key={key} prefetch={false}
                 >
                   <span className="block break-words text-xs font-semibold text-slate-300 sm:text-sm">{entry.name}</span>
-                  <span className="mt-2 block text-xl font-semibold tabular-nums text-white sm:text-2xl">{macroValue(entry.value, entry.unit)}</span>
+                  <span className="mt-2 block text-xl font-semibold tabular-nums text-white sm:text-2xl">{macroValue(value, entry.unit)}</span>
                   <span className="mt-1 block text-xs text-slate-400">
-                    {entry.reference_month ? macroMonth(entry.reference_month) : "Awaiting data"}
-                    {entry.methodology.startsWith("CMR calculation") ? " · CMR calculation" : null}
+                    {month ? macroMonth(month) : "Awaiting data"}
+                    {official ? " · Official first release" : entry.methodology.startsWith("CMR calculation") ? " · CMR calculation" : null}
                     {entry.unit === "thousand jobs" || entry.unit === "thousand positions" ? ` · ${entry.unit}` : null}
                   </span>
                 </Link>

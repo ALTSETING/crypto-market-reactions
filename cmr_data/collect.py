@@ -16,14 +16,15 @@ from pathlib import Path
 from urllib.error import HTTPError
 
 import psycopg2
-from psycopg2.extras import execute_values
 from cmr_data.archive_sources import download_archive
 from cmr_data.bls import fetch_bls, normalize, validate_years
 from cmr_data.ces_vintage import collect_vintages
+from cmr_data.cpi_vintage import collect_cpi_vintages
 from cmr_data.indicators import HISTORY_START
 from cmr_data.releases import EXPECTED, read_archive_document
 from cmr_data.store import (
-    SOURCE, can_collect, connect, finish_run, save_document, save_snapshot_rows, seed_indicators, start_run,
+    SOURCE, can_collect, connect, finish_run, save_document, save_release_values, save_snapshot_rows, seed_indicators,
+    start_run,
 )
 
 
@@ -102,32 +103,8 @@ def save_releases(connection, directory: Path) -> dict:
                     counts["partial"] += 1
                     emit({"archive_file": document.path.name, "report_month": str(release.report_month),
                           "missing_current": gaps})
-                values = [
-                    (SOURCE, row.indicator, row.reference_month, release.report_month, row.value,
-                     release.published_on, release.published_at, doc_id, row.locator,
-                     release.first_publication_evidence(row))
-                    for row in release.values
-                ]
-                result = execute_values(
-                    cursor,
-                    """INSERT INTO cmr_macro.economic_releases AS existing
-                       (source_id, indicator, reference_month, report_month, value, published_on, published_at,
-                        document_id, locator, first_publication_evidence)
-                       VALUES %s
-                       ON CONFLICT (source_id, indicator, reference_month, published_on, value)
-                       DO UPDATE SET report_month = excluded.report_month, published_at = excluded.published_at,
-                           document_id = excluded.document_id, locator = excluded.locator,
-                           first_publication_evidence = excluded.first_publication_evidence
-                       WHERE (excluded.first_publication_evidence IS NOT NULL AND
-                              existing.first_publication_evidence IS NULL) OR EXISTS (
-                           SELECT 1 FROM cmr_macro.source_documents d WHERE d.id = existing.document_id
-                             AND NOT cmr_macro.approved_release_url(d.url)
-                       )
-                       RETURNING id""",
-                    values, fetch=True,
-                )
                 counts["parsed"] += 1
-                counts["inserted"] += len(result)
+                counts["inserted"] += save_release_values(cursor, release, doc_id)
     finally:
         if pool:
             pool.shutdown(cancel_futures=True)
@@ -183,8 +160,8 @@ def execute(connection, args) -> int:
             if args.job == "archives":
                 status, counts, error_code = archives(connection, args, still_enabled)
             elif args.job == "vintages":
-                counts = collect_vintages(connection, still_enabled)
-                incomplete = counts["pending_issues"] or counts["conflicts"]
+                counts = (collect_cpi_vintages if args.cpi else collect_vintages)(connection, still_enabled)
+                incomplete = counts.get("pending_issues") or counts.get("conflicts")
                 status, error_code = ("partial", "ces_vintage_gaps") if incomplete else ("success", None)
             else:
                 snapshots = load_snapshots(args, still_enabled)
@@ -216,7 +193,8 @@ def main() -> int:
     series.add_argument("--start-year", type=int, default=HISTORY_START.year - 1)
     series.add_argument("--end-year", type=int, default=now().year)
     series.add_argument("--snapshot", action="append", type=Path, help="Reimport a verified local capture")
-    commands.add_parser("vintages", help="Import published CES vintages using verified Employment Situation issues")
+    vintages = commands.add_parser("vintages", help="Import original benchmark workbooks")
+    vintages.add_argument("--cpi", action="store_true", help="Import seasonally adjusted CPI index workbooks")
     press = commands.add_parser("archives")
     press.add_argument("--directory", type=Path)
     press.add_argument("--fetch", action="store_true")

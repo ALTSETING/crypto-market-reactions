@@ -25,8 +25,8 @@ const schemas = {
     seasonal_adjustment: { type: "string", enum: ["SA", "NSA"] }, methodology: string,
   },
   observations: {
-    ...common, observed_at: timestamp, published_at: { type: "null" },
-    vintage_kind: { type: "string", enum: ["cmr_calculation", "api_snapshot"] },
+    ...common, observed_at: timestamp, published_at: timestamp,
+    vintage_kind: { type: "string", enum: ["cmr_calculation", "api_snapshot", "first_release", "official_vintage"] },
     baseline_sha256: { anyOf: [sha, { type: "null" }] }, footnotes: { type: "array", items: { type: "object" } },
   },
   releases: {
@@ -36,14 +36,16 @@ const schemas = {
   revisions: {
     ...common, previous_value: number, previous_sha256: sha, published_on: date, published_at: timestamp,
     previous_published_on: date, observed_at: timestamp, previous_observed_at: timestamp,
-    vintage_kind: { type: "string", enum: ["official_release", "observed_snapshot"] },
+    vintage_kind: { type: "string", enum: ["official_release", "observed_snapshot", "cmr_annual_calculation"] },
+    edition_year: { type: ["integer", "null"], description: "Last reference year of a BLS CPI seasonal workbook." },
+    previous_edition_year: { type: ["integer", "null"] },
   },
 };
 
 const summaries: Record<MacroResource, string> = {
   sources: "Source rights, eligibility, provenance terms, freshness and available history",
   indicators: "Indicators, BLS series IDs, units, seasonal adjustment and methodology",
-  observations: "Current-vintage monthly BLS statistics and CMR calculations",
+  observations: "Current-vintage statistics or the latest verified official edition at a Point-in-Time cutoff",
   releases: "Values printed in archived official releases and confirmed publication dates",
   revisions: "Changes across archived official releases or CMR snapshots",
 };
@@ -53,7 +55,7 @@ function row(resource: MacroResource) {
 }
 
 function operation(resource: MacroResource) {
-  const parameters: { name: string; in: "query"; schema: Record<string, unknown> }[] = [
+  const parameters: { name: string; in: "query"; schema: Record<string, unknown>; description?: string }[] = [
     { name: "source", in: "query", schema: code },
     { name: "page", in: "query", schema: { type: "integer", minimum: 1, maximum: 1000, default: 1 } },
     { name: "limit", in: "query", schema: { type: "integer", minimum: 1, maximum: 100, default: 25 } },
@@ -64,6 +66,10 @@ function operation(resource: MacroResource) {
       parameters.push({ name: param, in: "query", schema: { ...string, format: "date" } });
     }
   }
+  if (resource === "observations") parameters.push({
+    name: "as_of", in: "query", schema: { ...string, format: "date-time" },
+    description: "UTC cutoff with an explicit offset. Only values from official bulletins with confirmed publication times are eligible.",
+  });
   const properties = {
     data: { type: "array", items: row(resource) },
     tier: { type: "string", enum: ["free", "premium"] },

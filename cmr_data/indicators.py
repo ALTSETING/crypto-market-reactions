@@ -26,7 +26,8 @@ class Indicator:
     def methodology(self) -> str:
         if self.percent_change:
             baseline = "t−1" if self.lag == 1 else "t−12"
-            return f"CMR calculation · 100 × (index[t] ÷ index[{baseline}] − 1) · 2 decimal places"
+            level = "earnings" if self.series_id == "CES0500000003" else "index"
+            return f"CMR calculation · 100 × ({level}[t] ÷ {level}[{baseline}] − 1) · 2 decimal places"
         if self.lag:
             return "CMR calculation · employment[t] − employment[t−1]"
         return "BLS time-series value"
@@ -40,6 +41,8 @@ INDICATORS = (
     Indicator("nonfarm_payrolls", "Nonfarm Payrolls", "CES0000000001", "thousand jobs", 1),
     Indicator("unemployment_rate", "Unemployment Rate", "LNS14000000", "%"),
     Indicator("average_hourly_earnings", "Average Hourly Earnings", "CES0500000003", "USD/hour"),
+    Indicator("average_hourly_earnings_mom", "Average Hourly Earnings MoM", "CES0500000003", "%", 1, True),
+    Indicator("average_hourly_earnings_yoy", "Average Hourly Earnings YoY", "CES0500000003", "%", 12, True),
     Indicator("ppi_mom", "PPI Final Demand MoM", "WPSFD4", "%", 1, True),
     Indicator("jolts_job_openings", "JOLTS Job Openings", "JTS000000000000000JOL", "thousand positions"),
 )

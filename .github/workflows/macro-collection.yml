@@ -62,3 +62,8 @@ jobs:
         env:
           CMR_MACRO_COLLECTOR_DATABASE_URL: ${{ secrets.CMR_MACRO_COLLECTOR_DATABASE_URL }}
         run: python -m cmr_data.collect vintages
+      - name: Import CPI seasonal benchmark workbooks
+        if: ${{ !cancelled() && (github.event.schedule == '12 20 1 * *' || inputs.job == 'vintages') }}
+        env:
+          CMR_MACRO_COLLECTOR_DATABASE_URL: ${{ secrets.CMR_MACRO_COLLECTOR_DATABASE_URL }}
+        run: python -m cmr_data.collect vintages --cpi

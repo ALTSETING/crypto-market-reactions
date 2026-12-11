@@ -7,14 +7,17 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from openpyxl import Workbook
 
 from cmr_data.archive_sources import official_pdf
 from cmr_data.bls import SERIES, normalize, save_snapshot
+from cmr_data.calendar import WARSAW, calendar_time, parse_calendar
 from cmr_data.ces_vintage import read_vintages
 from cmr_data.indicators import INDICATORS_BY_CODE, calculate, months_before
-from cmr_data.releases import parse_release
+from cmr_data.live import retry_until
+from cmr_data.releases import parse_release, ppi_table_values
 from cmr_data.sources import Use, require_use
 
 
@@ -145,6 +148,45 @@ from +48,000 to -17,000, and the change for January was revised down by 4,000, f
         self.assertFalse(official_pdf("https://fraser.stlouisfed.org/files/docs/releases/jolts/jolts_20170316.pdf"))
         self.assertFalse(official_pdf("https://www.dol.gov/newsroom/economicdata/cpi_02312026.pdf"))
         self.assertFalse(official_pdf("https://www.bls.gov.example.test/news.release/archives/jolts_12012026.pdf"))
+
+    def test_release_calendar_uses_latest_sequence_and_resolves_dst(self):
+        parts = ["BEGIN:VCALENDAR", "PRODID:-//Department of Labor//Bureau of Labor Statistics//EN"]
+        for uid, title, start, sequence in (
+            ("cpi", "Consumer Price Index", "20260305T083000", 1),
+            ("cpi", "Consumer Price Index", "20260310T083000", 2),
+            ("jobs", "Employment Situation", "20260306T083000", 1),
+            ("ppi", "Producer Price Index", "20261027T083000", 1),
+            ("jolts", "Job Openings and Labor Turnover Survey", "20260303T100000", 1),
+        ):
+            parts.extend(["BEGIN:VEVENT", f"UID:{uid}", f"SUMMARY:{title}", f"SEQUENCE:{sequence}",
+                          f"DTSTART;TZID=US-Eastern:{start}", "END:VEVENT"])
+        calendar = {event.family: event for event in parse_calendar("\r\n".join([*parts, "END:VCALENDAR"]).encode())}
+        self.assertEqual(calendar["cpi"].scheduled_at.isoformat(), "2026-03-10T12:30:00+00:00")
+        self.assertEqual(calendar["cpi"].scheduled_at.astimezone(WARSAW).isoformat(), "2026-03-10T13:30:00+01:00")
+        self.assertEqual(calendar["ppi"].scheduled_at.astimezone(WARSAW).isoformat(), "2026-10-27T13:30:00+01:00")
+        with self.assertRaises(ValueError):
+            calendar_time(";TZID=US-Eastern", "20260308T023000")
+
+    def test_retry_after_is_respected_for_numeric_and_absolute_headers(self):
+        url = "https://www.bls.gov/"
+        for header in ("120", "Thu, 10 Dec 2026 20:02:00 GMT"):
+            error = HTTPError(url, 429, "rate limited", {"Retry-After": header}, None)
+            self.assertEqual(retry_until(error, OBSERVED).isoformat(), "2026-12-10T20:02:00+00:00")
+
+    def test_ppi_table_checks_series_and_month_headings(self):
+        table = """
+Table 1. Producer price index percentage changes and weights for Final Demand-Intermediate Demand
+  [October 2026]
+  Seasonally adjusted 1-month percent change
+  June toJulyp      July toAug.p      Aug. toSept.p      Sept. toOct.p
+  Final demand. . . . . . . . . . .   FD  4  100.000  6.5  -0.1  0.1  0.4  1.4  0.3
+"""
+        values = ppi_table_values(table, date(2026, 10, 1))
+        self.assertEqual([(entry.reference_month.month, entry.value) for entry in values], [
+            (6, Decimal("-0.1")), (7, Decimal("0.1")), (8, Decimal("0.4")),
+            (9, Decimal("1.4")), (10, Decimal("0.3")),
+        ])
+        self.assertEqual(ppi_table_values(table.replace("Sept. toOct", "Aug. toOct"), date(2026, 10, 1)), [])
 
     def test_ces_workbook_keeps_published_revisions_and_cell_provenance(self):
         workbook = Workbook()

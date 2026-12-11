@@ -34,7 +34,7 @@ describe("macro API contract", () => {
 
   it("returns bounded filters and rejects invalid dates or duplicate parameters", () => {
     expect(parseMacroQuery(`${url}?from=2024-02-29&indicator=cpi_mom&limit=2&page=3`, "observations"))
-      .toEqual({ source: null, indicator: "cpi_mom", from: "2024-02-29", to: null, limit: 2, page: 3 });
+      .toEqual({ source: null, indicator: "cpi_mom", from: "2024-02-29", to: null, asOf: null, limit: 2, page: 3 });
     for (const search of [
       "from=2025-02-29", "from=2025-04-31", "from=2025-11-01&to=2025-01-01",
       "page=1001", "limit=101", "limit=1&limit=2", "unknown=1", "indicator=invalid-code!",
@@ -42,6 +42,10 @@ describe("macro API contract", () => {
       expect(() => parseMacroQuery(`${url}?${search}`, "observations")).toThrow();
     }
     expect(() => parseMacroQuery(`${url}?from=2024-02-29`, "sources")).toThrow();
+    expect(parseMacroQuery(`${url}?as_of=2026-03-10T14:30:00%2B01:00`, "observations").asOf)
+      .toBe("2026-03-10T14:30:00+01:00");
+    expect(() => parseMacroQuery(`${url}?as_of=2026-03-10T14:30:00`, "observations")).toThrow();
+    expect(() => parseMacroQuery(`${url}?as_of=2026-02-29T14:30:00Z`, "observations")).toThrow();
   });
 
   it("documents all five protected endpoints separately from the legacy API", () => {

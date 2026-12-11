@@ -79,11 +79,12 @@ class SameOriginRedirect(HTTPRedirectHandler):
 
 
 class Download:
-    def __init__(self, should_continue: Callable[[], bool] | None = None) -> None:
+    def __init__(self, should_continue: Callable[[], bool] | None = None, *, timeout: float = 20) -> None:
         self.last_request: dict[str, float] = {}
         self.robots: dict[str, RobotFileParser] = {}
         self.opener = build_opener(SameOriginRedirect())
         self.should_continue = should_continue
+        self.timeout = timeout
 
     def fetch(self, url: str, delay: float, limit: int) -> bytes:
         host = urlsplit(url).netloc
@@ -95,13 +96,13 @@ class Download:
         require_use("bls", Use.COLLECT)
         self.last_request[host] = time.monotonic()
         request = Request(url, headers={"User-Agent": USER_AGENT})
-        with self.opener.open(request, timeout=20) as response:
+        with self.opener.open(request, timeout=self.timeout) as response:
             content = response.read(limit + 1)
         if len(content) > limit:
             raise ValueError("Archive response exceeds the configured size limit")
         return content
 
-    def __call__(self, url: str, *, limit: int = MAX_DOCUMENT) -> bytes:
+    def policy(self, url: str) -> RobotFileParser:
         parts = urlsplit(url)
         origin = f"{parts.scheme}://{parts.netloc}"
         if origin not in ARCHIVE_PATHS:
@@ -116,7 +117,10 @@ class Download:
                 robots = b"User-agent: *\nDisallow:"
             policy.parse(robots.decode("utf-8").splitlines())
             self.robots[origin] = policy
-        policy = self.robots[origin]
+        return self.robots[origin]
+
+    def __call__(self, url: str, *, limit: int = MAX_DOCUMENT) -> bytes:
+        policy = self.policy(url)
         if not policy.can_fetch(USER_AGENT, url):
             raise ValueError("Archive URL disallowed by robots.txt")
         rates = policy.request_rate(USER_AGENT)
